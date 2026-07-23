@@ -46,6 +46,10 @@ venv312/
 data/train/
 data/valid/
 data/test/
+train/
+valid/
+test/
+temp_dataset/
 data/**/*.cache
 runs/
 outputs/

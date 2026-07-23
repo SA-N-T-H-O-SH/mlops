@@ -1,0 +1,148 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: wildlife-db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: wildlife
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d wildlife"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: wildlife-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio
+    container_name: wildlife-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  mlflow:
+    build:
+      context: .
+      dockerfile: Service/Dockerfile
+    container_name: wildlife-mlflow
+    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:///mlflow/mlflow.db --default-artifact-root s3://wildlife-images/mlflow
+    environment:
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      MLFLOW_S3_IGNORE_TLS: "true"
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow_data:/mlflow
+    depends_on:
+      minio:
+        condition: service_healthy
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Service/Dockerfile
+    container_name: wildlife-gateway
+    command: uvicorn Service.app:app --host 0.0.0.0 --port 8000
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/wildlife
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: wildlife-images
+      REDIS_URL: redis://redis:6379/0
+      QUEUE_NAME: wildlife_ingestion_queue
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      MLFLOW_S3_IGNORE_TLS: "true"
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      CAMERA_TOKENS: cam_secret_token_default
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: .
+      dockerfile: Service/Dockerfile
+    container_name: wildlife-worker
+    command: python Service/worker.py
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/wildlife
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: wildlife-images
+      REDIS_URL: redis://redis:6379/0
+      QUEUE_NAME: wildlife_ingestion_queue
+      Boundary_Cooldown: 30
+      Boundary_X1: 200
+      Boundary_Y1: 200
+      Boundary_X2: 440
+      Boundary_Y2: 280
+      Target_Classes: "16,17,18,19,20,21,22,23,24,25"
+      YOLO_MODEL_NAME: yolov8n.pt
+      WORKER_POLL_INTERVAL: 0.1
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  simulator:
+    build:
+      context: .
+      dockerfile: Service/Dockerfile
+    container_name: wildlife-simulator
+    command: python simulator/camera_simulator.py
+    environment:
+      GATEWAY_URL: http://gateway:8000/ingest
+      FRAME_INTERVAL: 2.0
+      VIDEO_SOURCE: synthetic
+      CAMERA_TOKEN: cam_secret_token_default
+      HEADLESS: "true"
+    depends_on:
+      gateway:
+        condition: service_started
+
+volumes:
+  postgres_data:
+  minio_data:
+  mlflow_data:
