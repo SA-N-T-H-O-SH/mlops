@@ -1,0 +1,25 @@
+# Secrets - pass via docker-compose environment instead
+.env
+
+# Local virtual environments (several GB)
+.venv/
+venv/
+
+# Datasets and training output (models/ is kept so the worker has weights)
+data/train/
+data/valid/
+data/test/
+data/merged/
+data/labels_backup_original/
+data/**/*.cache
+runs/
+outputs/
+temp/
+temp_dataset/
+
+# Tooling
+.git/
+__pycache__/
+*.py[cod]
+.vscode/
+.idea/

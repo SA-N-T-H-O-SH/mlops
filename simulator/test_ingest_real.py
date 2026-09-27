@@ -53,7 +53,7 @@ def test_ingest():
             import subprocess
             cmd = [
                 "docker-compose", "exec", "-T", "gateway", "python", "-c",
-                "from Service.db import SessionLocal, DetectionEvent; s=SessionLocal(); events=s.query(DetectionEvent).all(); print(f'Total: {len(events)}'); [print(f'- Detected {e.species} (Conf: {e.confidence:.2f}) | Crossed: {e.boundary_crossed} | S3: {e.s3_key}') for e in events]"
+                "from Service.db import SessionLocal, DetectionEvent; s=SessionLocal(); events=s.query(DetectionEvent).all(); print(f'Total: {len(events)}'); [print(f'- Detected {e.species} (Conf: {e.confidence:.2f}) | Alert: {e.alert_triggered} | S3: {e.s3_key}') for e in events]"
             ]
             result = subprocess.run(cmd, capture_output=True, text=True)
             print(result.stdout)

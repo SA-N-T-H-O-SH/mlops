@@ -1,7 +1,7 @@
 import os
 import json
 from datetime import datetime
-from sqlalchemy import create_engine, Column, Integer, String, Float, Boolean, DateTime
+from sqlalchemy import create_engine, text, Column, Integer, String, Float, Boolean, DateTime
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@db:5432/wildlife")
@@ -19,7 +19,7 @@ class DetectionEvent(Base):
     species = Column(String, index=True)
     confidence = Column(Float)
     bbox = Column(String)  # Stored as serialized JSON string (e.g., "[x1, y1, x2, y2]")
-    boundary_crossed = Column(Boolean, default=False, index=True)
+    alert_triggered = Column(Boolean, default=False, index=True)  # True for wild animals (target classes)
 
     def to_dict(self):
         return {
@@ -29,7 +29,7 @@ class DetectionEvent(Base):
             "species": self.species,
             "confidence": self.confidence,
             "bbox": json.loads(self.bbox) if self.bbox else None,
-            "boundary_crossed": self.boundary_crossed
+            "alert_triggered": self.alert_triggered
         }
 
 class HumanAnnotation(Base):
@@ -50,11 +50,26 @@ class HumanAnnotation(Base):
             "created_at": self.created_at.isoformat() if self.created_at else None
         }
 
+def migrate_boundary_column():
+    """Rename the old boundary_crossed column (virtual fence was removed) on existing databases"""
+    if engine.dialect.name != "postgresql":
+        return
+    with engine.begin() as conn:
+        conn.execute(text("""
+            DO $$ BEGIN
+                IF EXISTS (SELECT 1 FROM information_schema.columns
+                           WHERE table_name = 'detection_events' AND column_name = 'boundary_crossed') THEN
+                    ALTER TABLE detection_events RENAME COLUMN boundary_crossed TO alert_triggered;
+                END IF;
+            END $$;
+        """))
+
 def init_db():
     import time
     for i in range(15):
         try:
             Base.metadata.create_all(bind=engine)
+            migrate_boundary_column()
             print("📋 PostgreSQL tables initialized successfully.")
             return
         except Exception as e:
@@ -62,6 +77,7 @@ def init_db():
             time.sleep(3)
     # Final attempt to propagate the error if it still fails
     Base.metadata.create_all(bind=engine)
+    migrate_boundary_column()
     print("📋 PostgreSQL tables initialized successfully.")
 
 def get_db():

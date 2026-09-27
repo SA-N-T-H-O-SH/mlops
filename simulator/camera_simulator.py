@@ -52,15 +52,9 @@ class CameraSimulator:
         frame[:, :, 0] = 30
         
         # Calculate moving coordinates for the "animal" circle
-        # It crosses the boundary (around x = 320) over time
+        # It moves across the frame over time
         x_center = int(100 + (step * 25) % 440)
         y_center = int(240 + np.sin(step * 0.5) * 60)
-        
-        # Draw the virtual boundary line (represented as coordinates 200, 200 to 440, 280)
-        # This matches the default env parameters Boundary_X1, Boundary_Y1, etc.
-        cv2.line(frame, (200, 200), (440, 280), (0, 0, 255), 2)
-        cv2.putText(frame, "Boundary Line (Fence)", (200, 190), 
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
         
         # Draw the "animal" shape (yellow circle)
         cv2.circle(frame, (x_center, y_center), 30, (0, 242, 255), -1)

@@ -110,13 +110,11 @@ services:
       MINIO_BUCKET: wildlife-images
       REDIS_URL: redis://redis:6379/0
       QUEUE_NAME: wildlife_ingestion_queue
-      Boundary_Cooldown: 30
-      Boundary_X1: 200
-      Boundary_Y1: 200
-      Boundary_X2: 440
-      Boundary_Y2: 280
-      Target_Classes: "16,17,18,19,20,21,22,23,24,25"
-      YOLO_MODEL_NAME: yolov8n.pt
+      ALERT_COOLDOWN: 30
+      CONFIDENCE_THRESHOLD: 0.5
+      # Wildlife model class IDs that alert (fox, rabbit, moose, wolf, bear, elephant,
+      # leopard, tiger, wild_boar, monkey). person/dog/cow/goat are never alerted on.
+      Target_Classes: "0,1,2,4,5,6,7,8,9,10"
       WORKER_POLL_INTERVAL: 0.1
     depends_on:
       db:

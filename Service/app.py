@@ -132,11 +132,11 @@ def get_metrics(db: Session = Depends(get_db)):
     
     try:
         total_events = db.query(DetectionEvent).count()
-        boundary_crossings = db.query(DetectionEvent).filter(DetectionEvent.boundary_crossed == True).count()
+        wildlife_alerts = db.query(DetectionEvent).filter(DetectionEvent.alert_triggered == True).count()
     except Exception as db_err:
         print(f"⚠️ Failed to query metrics DB: {db_err}")
         total_events = 0
-        boundary_crossings = 0
+        wildlife_alerts = 0
 
     metrics_lines = [
         f"# HELP wildlife_queue_length Current number of pending image tasks in the Redis queue",
@@ -145,8 +145,8 @@ def get_metrics(db: Session = Depends(get_db)):
         f"# HELP wildlife_total_detections Total number of recorded animal detections",
         f"# TYPE wildlife_total_detections counter",
         f"wildlife_total_detections {total_events}",
-        f"# HELP wildlife_boundary_crossings Total number of animal boundary crossings detected",
-        f"# TYPE wildlife_boundary_crossings counter",
-        f"wildlife_boundary_crossings {boundary_crossings}"
+        f"# HELP wildlife_alerts_total Total number of wild animal detections that triggered an alert",
+        f"# TYPE wildlife_alerts_total counter",
+        f"wildlife_alerts_total {wildlife_alerts}"
     ]
     return PlainTextResponse("\n".join(metrics_lines) + "\n")
