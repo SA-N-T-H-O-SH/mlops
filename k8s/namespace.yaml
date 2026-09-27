@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: wildlife-mlops
+  labels:
+    app.kubernetes.io/name: wildlife-mlops
+    app.kubernetes.io/part-of: wildlife-detection-platform

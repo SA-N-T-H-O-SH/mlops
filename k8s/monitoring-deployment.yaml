@@ -1,0 +1,348 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: wildlife-mlops
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 5s
+      evaluation_interval: 5s
+
+    scrape_configs:
+      - job_name: 'wildlife-gateway'
+        static_configs:
+          - targets: ['gateway-service:8000']
+        metrics_path: '/metrics'
+
+      - job_name: 'wildlife-hitl'
+        static_configs:
+          - targets: ['hitl-service:8001']
+        metrics_path: '/metrics'
+
+      - job_name: 'wildlife-redis'
+        static_configs:
+          - targets: ['redis-exporter-service:9121']
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasource-config
+  namespace: wildlife-mlops
+data:
+  datasource.yml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus-service:9090
+        isDefault: true
+        editable: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-provider
+  namespace: wildlife-mlops
+data:
+  dashboards.yml: |
+    apiVersion: 1
+    providers:
+      - name: 'Wildlife MLOps Dashboards'
+        orgId: 1
+        folder: ''
+        type: file
+        disableDeletion: false
+        editable: true
+        options:
+          path: /var/lib/grafana/dashboards
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-json
+  namespace: wildlife-mlops
+data:
+  mlops_dashboard.json: |
+    {
+      "annotations": { "list": [] },
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 1,
+      "id": null,
+      "links": [],
+      "liveNow": false,
+      "panels": [
+        {
+          "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+          "id": 1,
+          "title": "Ingested Frames (Total)",
+          "type": "stat",
+          "targets": [
+            {
+              "expr": "sum(frames_ingested_total)",
+              "legendFormat": "Total Frames"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] } }
+          }
+        },
+        {
+          "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+          "id": 2,
+          "title": "Redis Queue Backlog Depth",
+          "type": "stat",
+          "targets": [
+            {
+              "expr": "redis_queue_length",
+              "legendFormat": "Queue Depth"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": { "mode": "thresholds" },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "yellow", "value": 20 },
+                  { "color": "red", "value": 50 }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+          "id": 3,
+          "title": "Uncertain Detections (60-75% Range)",
+          "type": "stat",
+          "targets": [
+            {
+              "expr": "uncertain_detections_total",
+              "legendFormat": "Pending Review"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] } }
+          }
+        },
+        {
+          "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+          "id": 4,
+          "title": "Human Annotations Submitted",
+          "type": "stat",
+          "targets": [
+            {
+              "expr": "human_annotations_total",
+              "legendFormat": "Ground Truths"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "purple", "value": null }] } }
+          }
+        },
+        {
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+          "id": 5,
+          "title": "Ingestion Rate & Latency (RPS / p95)",
+          "type": "timeseries",
+          "targets": [
+            {
+              "expr": "rate(frames_ingested_total[1m])",
+              "legendFormat": "RPS (Ingestion)"
+            },
+            {
+              "expr": "histogram_quantile(0.95, sum(rate(ingest_latency_seconds_bucket[1m])) by (le))",
+              "legendFormat": "p95 Latency (s)"
+            }
+          ]
+        },
+        {
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+          "id": 6,
+          "title": "YOLO Inference Latency (p90 / p99)",
+          "type": "timeseries",
+          "targets": [
+            {
+              "expr": "histogram_quantile(0.90, sum(rate(model_inference_latency_seconds_bucket[1m])) by (le))",
+              "legendFormat": "p90 Inference Latency (s)"
+            },
+            {
+              "expr": "histogram_quantile(0.99, sum(rate(model_inference_latency_seconds_bucket[1m])) by (le))",
+              "legendFormat": "p99 Inference Latency (s)"
+            }
+          ]
+        },
+        {
+          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 12 },
+          "id": 7,
+          "title": "Species Detections Breakdown (Data Drift Check)",
+          "type": "timeseries",
+          "targets": [
+            {
+              "expr": "sum(rate(detections_by_species_total[1m])) by (species)",
+              "legendFormat": "{{species}}"
+            }
+          ]
+        }
+      ],
+      "refresh": "5s",
+      "schemaVersion": 38,
+      "style": "dark",
+      "tags": ["mlops", "wildlife", "yolo"],
+      "time": { "from": "now-15m", "to": "now" },
+      "timepicker": {},
+      "timezone": "browser",
+      "title": "🐾 Wildlife MLOps Operational & Drift Dashboard",
+      "uid": "wildlife-mlops-dashboard"
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: wildlife-mlops
+  labels:
+    app: prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      containers:
+      - name: prometheus
+        image: prom/prometheus:latest
+        ports:
+        - containerPort: 9090
+        volumeMounts:
+        - name: config-volume
+          mountPath: /etc/prometheus/prometheus.yml
+          subPath: prometheus.yml
+      volumes:
+      - name: config-volume
+        configMap:
+          name: prometheus-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-service
+  namespace: wildlife-mlops
+spec:
+  type: ClusterIP
+  ports:
+  - port: 9090
+    targetPort: 9090
+  selector:
+    app: prometheus
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-exporter
+  namespace: wildlife-mlops
+  labels:
+    app: redis-exporter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis-exporter
+  template:
+    metadata:
+      labels:
+        app: redis-exporter
+    spec:
+      containers:
+      - name: redis-exporter
+        image: oliver006/redis_exporter:latest
+        env:
+        - name: REDIS_ADDR
+          value: "redis://wildlife-redis:6379"
+        ports:
+        - containerPort: 9121
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-exporter-service
+  namespace: wildlife-mlops
+spec:
+  type: ClusterIP
+  ports:
+  - port: 9121
+    targetPort: 9121
+  selector:
+    app: redis-exporter
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: wildlife-mlops
+  labels:
+    app: grafana
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      containers:
+      - name: grafana
+        image: grafana/grafana:latest
+        env:
+        - name: GF_SECURITY_ADMIN_USER
+          value: "admin"
+        - name: GF_SECURITY_ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: wildlife-secrets
+              key: GRAFANA_ADMIN_PASSWORD
+        ports:
+        - containerPort: 3000
+        volumeMounts:
+        - name: datasource-volume
+          mountPath: /etc/grafana/provisioning/datasources/datasource.yml
+          subPath: datasource.yml
+        - name: dashboard-provider-volume
+          mountPath: /etc/grafana/provisioning/dashboards/dashboards.yml
+          subPath: dashboards.yml
+        - name: dashboard-json-volume
+          mountPath: /var/lib/grafana/dashboards/mlops_dashboard.json
+          subPath: mlops_dashboard.json
+      volumes:
+      - name: datasource-volume
+        configMap:
+          name: grafana-datasource-config
+      - name: dashboard-provider-volume
+        configMap:
+          name: grafana-dashboard-provider
+      - name: dashboard-json-volume
+        configMap:
+          name: grafana-dashboard-json
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana-service
+  namespace: wildlife-mlops
+spec:
+  type: ClusterIP
+  ports:
+  - port: 3000
+    targetPort: 3000
+  selector:
+    app: grafana

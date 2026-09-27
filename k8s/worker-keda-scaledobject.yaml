@@ -1,0 +1,23 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: worker-queue-scaler
+  namespace: wildlife-mlops
+  labels:
+    app: worker
+    app.kubernetes.io/name: worker-queue-scaler
+    app.kubernetes.io/part-of: wildlife-detection-platform
+spec:
+  scaleTargetRef:
+    kind: Deployment
+    name: worker
+  minReplicaCount: 1
+  maxReplicaCount: 10
+  cooldownPeriod: 300
+  pollingInterval: 15
+  triggers:
+  - type: redis
+    metadata:
+      listName: wildlife_ingestion_queue
+      listLength: "5"
+      addressFromEnv: REDIS_URL

@@ -63,3 +63,25 @@ models/
 *.njsproj
 *.sln
 *.swp
+
+# Local databases / runtime artifacts
+*.db
+*.sqlite
+*.sqlite3
+*.log
+mlruns/
+mlartifacts/
+.pytest_cache/
+
+# DVC internals (DVC was initialised with no_scm, so it didn't create .dvc/.gitignore)
+.dvc/tmp/
+.dvc/cache/
+.dvc/config.local
+
+# Stray files
+/kubectl
+.DS_Store
+Thumbs.db
+
+# Kubernetes secrets (real values) — commit k8s/secrets.example.yaml instead
+k8s/secrets.yaml

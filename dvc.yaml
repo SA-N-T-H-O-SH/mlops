@@ -1,0 +1,8 @@
+stages:
+  retrain:
+    cmd: python Service/automated_retrain.py
+    deps:
+      - temp_dataset
+      - models/wildlife_detector.pt
+    outs:
+      - runs/wildlife_retrain/weights/best.pt

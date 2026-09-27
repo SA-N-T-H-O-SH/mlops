@@ -20,18 +20,16 @@ boundary:
 
 # Alert Settings
 alert:
-  cooldown_seconds: 30
+  cooldown_seconds: 5  # reduced for testing (raise to 30 for production)
   enabled: true
 
-# Target species to detect (COCO classes relevant to wildlife)
+# Target classes for the CUSTOM fine-tuned model (class IDs 0-6)
+# These match the forest-animals Roboflow dataset (nc: 7)
 target_classes:
-  - 16  # bird
-  - 17  # cat
-  - 18  # dog
-  - 19  # horse
-  - 20  # sheep
-  - 21  # cow
-  - 22  # elephant
-  - 23  # bear
-  - 24  # zebra
-  - 25  # giraffe
+  - 0  # class 1 (forest animal)
+  - 1  # class 2 (forest animal)
+  - 2  # class 3 (forest animal)
+  - 3  # class 4 (forest animal)
+  - 4  # class 5 (forest animal)
+  - 5  # class 5-variant (forest animal)
+  - 6  # object

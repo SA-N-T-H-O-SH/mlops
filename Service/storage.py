@@ -2,13 +2,28 @@ import os
 import boto3
 from botocore.client import Config
 
+from Service.config_utils import get_env_with_fallback
+
 class MinIOStorage:
     def __init__(self):
-        endpoint = os.getenv("MINIO_ENDPOINT", "minio:9000")
-        access_key = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
-        secret_key = os.getenv("MINIO_SECRET_KEY", "minioadmin")
-        self.bucket_name = os.getenv("MINIO_BUCKET", "wildlife-images")
-        secure = os.getenv("MINIO_SECURE", "False").lower() == "true"
+        raw_endpoint = os.getenv("MINIO_ENDPOINT")
+        if not raw_endpoint:
+            import socket
+            try:
+                socket.gethostbyname("minio")
+                default_ep = "minio:9000"
+            except socket.gaierror:
+                default_ep = "127.0.0.1:9000"
+                print("[FALLBACK] Host 'minio' not resolvable. Using localhost MinIO endpoint fallback: '127.0.0.1:9000'")
+            endpoint = get_env_with_fallback("MINIO_ENDPOINT", default_ep)
+        else:
+            endpoint = get_env_with_fallback("MINIO_ENDPOINT")
+
+        access_key = get_env_with_fallback("MINIO_ACCESS_KEY", "minioadmin")
+        secret_key = get_env_with_fallback("MINIO_SECRET_KEY", "minioadmin")
+        self.bucket_name = get_env_with_fallback("MINIO_BUCKET", "wildlife-images")
+        secure_val = get_env_with_fallback("MINIO_SECURE", "False")
+        secure = str(secure_val).lower() == "true"
         
         protocol = "https" if secure else "http"
         endpoint_url = f"{protocol}://{endpoint}"
@@ -16,33 +31,51 @@ class MinIOStorage:
             endpoint_url = endpoint
             
         print(f"🔗 Connecting to MinIO at {endpoint_url}")
+        self.s3 = None
         
-        self.s3 = boto3.client(
-            's3',
-            endpoint_url=endpoint_url,
-            aws_access_key_id=access_key,
-            aws_secret_access_key=secret_key,
-            config=Config(signature_version='s3v4'),
-            region_name='us-east-1'
-        )
-        self._ensure_bucket_exists()
+        # Fast 0.3s socket reachability check before attempting boto3 S3 calls
+        is_reachable = False
+        try:
+            import socket
+            clean_host = endpoint.replace("http://", "").replace("https://", "")
+            h, p = clean_host.split(":") if ":" in clean_host else (clean_host, 9000)
+            s = socket.create_connection((h, int(p)), timeout=0.3)
+            s.close()
+            is_reachable = True
+        except Exception:
+            is_reachable = False
+
+        if is_reachable:
+            try:
+                self.s3 = boto3.client(
+                    's3',
+                    endpoint_url=endpoint_url,
+                    aws_access_key_id=access_key,
+                    aws_secret_access_key=secret_key,
+                    config=Config(
+                        signature_version='s3v4',
+                        connect_timeout=0.8,
+                        read_timeout=1.0,
+                        retries={'max_attempts': 1}
+                    ),
+                    region_name='us-east-1'
+                )
+                self._ensure_bucket_exists()
+            except Exception as err:
+                print(f"⚠️ MinIO client notice: {err}")
+        else:
+            print(f"⚠️ MinIO endpoint '{endpoint_url}' unreachable. Using local disk fallbacks.")
 
     def _ensure_bucket_exists(self):
-        import time
-        for i in range(15):
+        try:
+            self.s3.head_bucket(Bucket=self.bucket_name)
+            print(f"🪣 Bucket '{self.bucket_name}' already exists.")
+        except Exception:
             try:
-                self.s3.head_bucket(Bucket=self.bucket_name)
-                print(f"🪣 Bucket '{self.bucket_name}' already exists.")
-                return
-            except Exception as e:
-                try:
-                    self.s3.create_bucket(Bucket=self.bucket_name)
-                    print(f"🪣 Created bucket: '{self.bucket_name}'")
-                    return
-                except Exception as create_err:
-                    print(f"⚠️ Waiting for MinIO... (attempt {i+1}/15): {create_err}")
-                    time.sleep(3)
-        raise RuntimeError("Could not connect to MinIO after multiple attempts")
+                self.s3.create_bucket(Bucket=self.bucket_name)
+                print(f"🪣 Created bucket: '{self.bucket_name}'")
+            except Exception as create_err:
+                print(f"⚠️ MinIO bucket check notice: {create_err}")
 
     def upload_file(self, file_path, object_name=None):
         """Upload a file from disk to MinIO"""

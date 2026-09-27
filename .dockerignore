@@ -1,0 +1,25 @@
+# Ignore git and environments
+.git
+.gitignore
+.env
+.venv
+venv/
+ENV/
+
+# Ignore ML model weights & datasets (handled via MinIO / runtime downloads)
+*.pt
+*.pth
+*.onnx
+*.engine
+data/
+temp_dataset/
+models/
+runs/
+outputs/
+temp/
+
+# Ignore IDE and cache files
+__pycache__/
+*.pyc
+.vscode/
+.idea/

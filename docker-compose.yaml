@@ -48,11 +48,12 @@ services:
       retries: 5
 
   mlflow:
+    image: wildlife-base:latest
     build:
       context: .
       dockerfile: Service/Dockerfile
     container_name: wildlife-mlflow
-    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:///mlflow/mlflow.db --default-artifact-root s3://wildlife-images/mlflow
+    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:////mlflow/mlflow.db --default-artifact-root s3://wildlife-images/mlflow
     environment:
       AWS_ACCESS_KEY_ID: minioadmin
       AWS_SECRET_ACCESS_KEY: minioadmin
@@ -67,6 +68,7 @@ services:
         condition: service_healthy
 
   gateway:
+    image: wildlife-base:latest
     build:
       context: .
       dockerfile: Service/Dockerfile
@@ -97,6 +99,7 @@ services:
         condition: service_healthy
 
   worker:
+    image: wildlife-base:latest
     build:
       context: .
       dockerfile: Service/Dockerfile
@@ -110,13 +113,8 @@ services:
       MINIO_BUCKET: wildlife-images
       REDIS_URL: redis://redis:6379/0
       QUEUE_NAME: wildlife_ingestion_queue
-      Boundary_Cooldown: 30
-      Boundary_X1: 200
-      Boundary_Y1: 200
-      Boundary_X2: 440
-      Boundary_Y2: 280
-      Target_Classes: "16,17,18,19,20,21,22,23,24,25"
-      YOLO_MODEL_NAME: yolov8n.pt
+      Target_Classes: "0,1,2,3,4,5,6"
+      YOLO_MODEL_NAME: models/wildlife_detector.pt
       WORKER_POLL_INTERVAL: 0.1
     depends_on:
       db:
@@ -127,20 +125,84 @@ services:
         condition: service_healthy
 
   simulator:
+    image: wildlife-base:latest
     build:
       context: .
       dockerfile: Service/Dockerfile
     container_name: wildlife-simulator
+    profiles:
+      - simulator
     command: python simulator/camera_simulator.py
     environment:
       GATEWAY_URL: http://gateway:8000/ingest
       FRAME_INTERVAL: 2.0
-      VIDEO_SOURCE: synthetic
+      VIDEO_SOURCE: dataset
+      DATASET_DIR: data/test/images
       CAMERA_TOKEN: cam_secret_token_default
       HEADLESS: "true"
     depends_on:
       gateway:
         condition: service_started
+  hitl-service:
+    image: wildlife-base:latest
+    build:
+      context: .
+      dockerfile: Service/Dockerfile
+    container_name: wildlife-hitl
+    command: uvicorn Service.hitl_app:app --host 0.0.0.0 --port 8001
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/wildlife
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: wildlife-images
+      REDIS_URL: redis://redis:6379/0
+      UNCERTAINTY_MIN: 0.60
+      UNCERTAINTY_MAX: 0.75
+    ports:
+      - "8001:8001"
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: wildlife-prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+    depends_on:
+      - gateway
+      - hitl-service
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: wildlife-grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards
+      - ./monitoring/grafana/dashboards/mlops_dashboard.json:/var/lib/grafana/dashboards/mlops_dashboard.json
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+
+  redis-exporter:
+    image: oliver006/redis_exporter:latest
+    container_name: wildlife-redis-exporter
+    environment:
+      - REDIS_ADDR=redis://redis:6379
+    ports:
+      - "9121:9121"
+    depends_on:
+      redis:
+        condition: service_healthy
 
 volumes:
   postgres_data:

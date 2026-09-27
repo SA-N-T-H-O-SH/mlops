@@ -1,15 +1,43 @@
 import os
+import sys
 import uuid
 from datetime import datetime
+from pathlib import Path
+
+# Ensure root workspace directory is in sys.path
+root_dir = Path(__file__).resolve().parent.parent
+if str(root_dir) not in sys.path:
+    sys.path.insert(0, str(root_dir))
+
+# Force UTF-8 encoding on stdout/stderr to prevent Windows cp1252 UnicodeEncodeError on emojis
+if hasattr(sys.stdout, 'reconfigure'):
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+if hasattr(sys.stderr, 'reconfigure'):
+    try:
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 from fastapi import FastAPI, File, UploadFile, Depends, HTTPException, BackgroundTasks, Header
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 import json
 
+from prometheus_client import Counter, Histogram, Gauge, generate_latest, CONTENT_TYPE_LATEST
+
 from Service.db import init_db, get_db, DetectionEvent, HumanAnnotation
 from Service.storage import MinIOStorage
 from Service.queue_manager import RedisQueueManager
+from Service.config_utils import get_env_with_fallback
+
+# Prometheus Metrics
+INGEST_COUNTER = Counter('frames_ingested_total', 'Total frames ingested via Gateway', ['status'])
+INGEST_LATENCY = Histogram('ingest_latency_seconds', 'Latency of /ingest endpoint processing')
+REDIS_QUEUE_GAUGE = Gauge('redis_queue_length', 'Pending queue tasks count')
 
 app = FastAPI(
     title="Wildlife Intrusion Gateway", 
@@ -22,9 +50,10 @@ storage = None
 queue = None
 
 # Load authorized camera tokens from environment variable
+raw_tokens = get_env_with_fallback("CAMERA_TOKENS", "cam_secret_token_default")
 CAMERA_TOKENS = set(
     token.strip() 
-    for token in os.getenv("CAMERA_TOKENS", "cam_secret_token_default").split(",") 
+    for token in raw_tokens.split(",") 
     if token.strip()
 )
 
@@ -50,15 +79,18 @@ async def ingest_image(
     x_camera_token: str = Header(None)
 ):
     global storage, queue
+    start_time = datetime.utcnow()
     
     # Authenticate request
     if CAMERA_TOKENS and (not x_camera_token or x_camera_token not in CAMERA_TOKENS):
+        INGEST_COUNTER.labels(status='401').inc()
         raise HTTPException(
             status_code=401, 
             detail="Unauthorized: Invalid or missing camera token"
         )
         
     if not file:
+        INGEST_COUNTER.labels(status='400').inc()
         raise HTTPException(status_code=400, detail="No file uploaded")
     
     # Generate unique filename for MinIO
@@ -78,11 +110,17 @@ async def ingest_image(
         }
         queue.enqueue(task)
         
+        elapsed = (datetime.utcnow() - start_time).total_seconds()
+        INGEST_LATENCY.observe(elapsed)
+        INGEST_COUNTER.labels(status='200').inc()
+        
         return {
-            "status": "queued",
-            "s3_key": s3_key
+            "status": "received", 
+            "s3_key": s3_key, 
+            "message": "Image enqueued for inference worker successfully."
         }
     except Exception as e:
+        INGEST_COUNTER.labels(status='500').inc()
         print(f"❌ Error during ingestion of {file.filename}: {e}")
         raise HTTPException(status_code=500, detail=f"Ingestion failed: {str(e)}")
 
@@ -104,10 +142,12 @@ class ReviewSubmitRequest(BaseModel):
 @app.get("/review/pending")
 def get_pending_reviews(db: Session = Depends(get_db)):
     """Fetch uncertain detections for human review (Active Learning)"""
-    # Using 30% to 60% confidence as our uncertainty sweet spot
+    # Using 60% to 75% confidence as our uncertainty sweet spot
+    unc_min = get_env_with_fallback("UNCERTAINTY_MIN", 0.60, float)
+    unc_max = get_env_with_fallback("UNCERTAINTY_MAX", 0.75, float)
     uncertain_events = db.query(DetectionEvent).filter(
-        DetectionEvent.confidence > 0.30,
-        DetectionEvent.confidence < 0.60
+        DetectionEvent.confidence >= unc_min,
+        DetectionEvent.confidence <= unc_max
     ).order_by(DetectionEvent.timestamp.desc()).limit(20).all()
     
     return [event.to_dict() for event in uncertain_events]
@@ -127,26 +167,7 @@ def submit_human_review(request: ReviewSubmitRequest, db: Session = Depends(get_
 
 @app.get("/metrics")
 def get_metrics(db: Session = Depends(get_db)):
-    """Exposes Prometheus text format metrics for KEDA/Kubernetes scaling"""
+    """Exposes Prometheus text format metrics for Prometheus scraper & Grafana"""
     q_len = queue.get_length() if queue else 0
-    
-    try:
-        total_events = db.query(DetectionEvent).count()
-        boundary_crossings = db.query(DetectionEvent).filter(DetectionEvent.boundary_crossed == True).count()
-    except Exception as db_err:
-        print(f"⚠️ Failed to query metrics DB: {db_err}")
-        total_events = 0
-        boundary_crossings = 0
-
-    metrics_lines = [
-        f"# HELP wildlife_queue_length Current number of pending image tasks in the Redis queue",
-        f"# TYPE wildlife_queue_length gauge",
-        f"wildlife_queue_length {q_len}",
-        f"# HELP wildlife_total_detections Total number of recorded animal detections",
-        f"# TYPE wildlife_total_detections counter",
-        f"wildlife_total_detections {total_events}",
-        f"# HELP wildlife_boundary_crossings Total number of animal boundary crossings detected",
-        f"# TYPE wildlife_boundary_crossings counter",
-        f"wildlife_boundary_crossings {boundary_crossings}"
-    ]
-    return PlainTextResponse("\n".join(metrics_lines) + "\n")
+    REDIS_QUEUE_GAUGE.set(q_len)
+    return PlainTextResponse(generate_latest(), media_type=CONTENT_TYPE_LATEST)
