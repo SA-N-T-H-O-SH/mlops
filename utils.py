@@ -7,14 +7,6 @@ import numpy as np
 import os
 from datetime import datetime
 
-def draw_boundary(frame, boundary_points, label="BOUNDARY"):
-    """Draw virtual boundary on frame"""
-    cv2.polylines(frame, [boundary_points], False, (0, 0, 255), 2)
-    cv2.putText(frame, label, 
-               (boundary_points[0][0], boundary_points[0][1] - 10),
-               cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
-    return frame
-
 def add_timestamp(frame):
     """Add timestamp overlay to frame"""
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')

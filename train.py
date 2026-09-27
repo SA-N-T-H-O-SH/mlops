@@ -34,7 +34,7 @@ def train_model():
         workers=4,                       # number of data loading workers
         patience=10,                     # early stopping patience
         save=True,                       # save checkpoints
-        project='runs',                  # top-level output directory
+        project='runs/train',             # top-level output directory (avoids runs/detect/runs nesting)
         name='wildlife_detector',        # experiment name
         exist_ok=True,                   # overwrite existing
         pretrained=True,                 # use pretrained weights
@@ -56,6 +56,22 @@ def train_model():
 
 def evaluate_model(weights_path):
     """Evaluate trained model on validation set"""
+    weights_path = Path(weights_path)
+    
+    # Fallback: if canonical copy is missing, find weights in runs/
+    if not weights_path.exists():
+        fallback_paths = [
+            Path('runs/train/wildlife_detector/weights/best.pt'),
+            Path('runs/detect/runs/train/wildlife_detector/weights/best.pt'),
+        ]
+        for fp in fallback_paths:
+            if fp.exists():
+                print(f"⚠️  Canonical weights missing, using fallback: {fp}")
+                weights_path = fp
+                break
+        else:
+            raise FileNotFoundError(f"No weights found. Expected: {weights_path}")
+    
     model = YOLO(str(weights_path))
     metrics = model.val(data='data/data.yaml')
     

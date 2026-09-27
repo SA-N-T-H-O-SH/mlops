@@ -1,7 +1,7 @@
 # Model Configuration
 model:
-  name: yolov8n.pt  # or yolov8s.pt, yolov8m.pt
-  confidence_threshold: 0.3
+  name: yolov8n.pt  # pretrained base weights used by train.py (detect.py uses models/wildlife_detector.pt)
+  confidence_threshold: 0.5  # ignore weak guesses (e.g. 35% "wolf") to avoid false alerts
   iou_threshold: 0.5
 
 # Camera / Input
@@ -11,27 +11,22 @@ input:
   height: 480
   fps: 15
 
-# Boundary (ROI) - define a virtual fence
-boundary:
-  x1: 200
-  y1: 200
-  x2: 440
-  y2: 280
-
 # Alert Settings
 alert:
-  cooldown_seconds: 30
+  cooldown_seconds: 5  # reduced for testing (raise to 30 for production)
   enabled: true
 
-# Target species to detect (COCO classes relevant to wildlife)
+# Wildlife classes to detect and alert on (class IDs from data/data.yaml).
+# Person (3) and domestic animals (11 dog, 12 cow, 13 goat) are intentionally
+# excluded: they are never shown or alerted on.
 target_classes:
-  - 16  # bird
-  - 17  # cat
-  - 18  # dog
-  - 19  # horse
-  - 20  # sheep
-  - 21  # cow
-  - 22  # elephant
-  - 23  # bear
-  - 24  # zebra
-  - 25  # giraffe
+  - 0   # fox
+  - 1   # rabbit
+  - 2   # moose
+  - 4   # wolf
+  - 5   # bear
+  - 6   # elephant
+  - 7   # leopard
+  - 8   # tiger
+  - 9   # wild_boar
+  - 10  # monkey

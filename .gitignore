@@ -63,3 +63,5 @@ models/
 *.njsproj
 *.sln
 *.swp
+data/merged/
+data/labels_backup_original/
