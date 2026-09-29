@@ -1,8 +1,13 @@
+# Offline, reproducible training of the base model (Santhosh's 14-class detector).
+# Build data/merged first with: python prepare_dataset.py <wildsense_dir> <elephants19_dir>
+# Online retraining (human labels, gate, promotion) runs in the trainer service instead.
 stages:
-  retrain:
-    cmd: python Service/automated_retrain.py
+  train:
+    cmd: python train.py
     deps:
-      - temp_dataset
-      - models/wildlife_detector.pt
+      - train.py
+      - config.yaml
+      - data/data.yaml
+      - data/merged
     outs:
-      - runs/wildlife_retrain/weights/best.pt
+      - models/wildlife_detector.pt

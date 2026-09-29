@@ -41,6 +41,7 @@ FRAME_INTERVAL_DEFAULT = get_env_with_fallback("FRAME_INTERVAL", 1.0, float)
 VIDEO_SOURCE_DEFAULT = get_env_with_fallback("VIDEO_SOURCE", "0")  # Default to Laptop Webcam '0'
 DATASET_DIR_DEFAULT = get_env_with_fallback("DATASET_DIR", "data/test/images")
 CAMERA_TOKEN_DEFAULT = get_env_with_fallback("CAMERA_TOKEN", "cam_secret_token_default")
+CAMERA_ID = get_env_with_fallback("CAMERA_ID", "sim-cam-01")
 PORT_DEFAULT = get_env_with_fallback("PORT", 8003, int)
 
 class CameraEngine:
@@ -229,6 +230,7 @@ class SimulatorState:
             payload = jpeg_bytes.tobytes()
             files = {'file': (filename, payload, 'image/jpeg')}
             headers = {'X-Camera-Token': token} if token else {}
+            headers['X-Camera-Id'] = CAMERA_ID
 
             res = requests.post(target_url, files=files, headers=headers, timeout=(2.0, 4.0))
             latency = (time.time() - start_t) * 1000.0
@@ -889,7 +891,32 @@ def get_brutalist_ui():
     return HTMLResponse(content=html_content)
 
 
+def ingest_url(url: str) -> str:
+    """Accept either the full ingest endpoint or just the gateway / load balancer base URL"""
+    url = url.strip().rstrip("/")
+    if "://" not in url:
+        url = f"http://{url}"
+    return url if url.endswith("/ingest") else f"{url}/ingest"
+
+
 if __name__ == "__main__":
-    port = get_env_with_fallback("PORT", 8003, int)
-    print(f"🚀 Launching Laptop Camera Simulator & Brutalist Test Bench on http://localhost:{port}")
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="info")
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Camera simulator: streams frames to the ingestion gateway")
+    parser.add_argument("--url", help="Gateway ingest URL or base URL, e.g. http://my-alb.amazonaws.com "
+                                      "(default: GATEWAY_URL env or http://localhost:8000/ingest)")
+    parser.add_argument("--token", help="Camera token (X-Camera-Token) (default: CAMERA_TOKEN env)")
+    parser.add_argument("--camera-id", help="Camera id shown on alerts (default: CAMERA_ID env or sim-cam-01)")
+    parser.add_argument("--port", type=int, default=PORT_DEFAULT, help="Port for this simulator's web UI (default 8003)")
+    args = parser.parse_args()
+
+    if args.url:
+        state.target_url = ingest_url(args.url)
+    if args.token:
+        state.camera_token = args.token
+    if args.camera_id:
+        CAMERA_ID = args.camera_id
+
+    print(f"🎯 Sending frames to {state.target_url} as camera '{CAMERA_ID}'")
+    print(f"🚀 Launching Laptop Camera Simulator & Brutalist Test Bench on http://localhost:{args.port}")
+    uvicorn.run(app, host="0.0.0.0", port=args.port, log_level="info")

@@ -1,0 +1,66 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Local Kubernetes (Docker Desktop / kind / minikube):
+#   * PostgreSQL, Redis and MinIO run inside the cluster (dependencies.yaml)
+#   * images are the locally built wildlife-base:latest (docker compose build)
+#   * gateway, console, Grafana and MinIO are LoadBalancer services -> localhost on Docker Desktop
+#
+#   cp k8s/overlays/local/secrets.env.example k8s/overlays/local/secrets.env
+#   kubectl apply -k k8s/overlays/local
+namespace: wildlife-mlops
+
+resources:
+  - ../../base
+  - dependencies.yaml
+
+secretGenerator:
+  - name: wildlife-secrets
+    envs:
+      - secrets.env   # git-ignored; copy secrets.env.example
+
+images:
+  - name: wildlife-base
+    newName: wildlife-base
+    newTag: latest
+
+patches:
+  # Use the locally built image instead of pulling
+  - target:
+      kind: Deployment
+      labelSelector: "app in (gateway,worker,trainer,hitl-service,mlflow)"
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent
+
+  # In-cluster MinIO instead of AWS S3
+  - target: {kind: ConfigMap, name: wildlife-config}
+    patch: |-
+      - {op: replace, path: /data/S3_ENDPOINT_URL, value: "http://minio:9000"}
+      - {op: add, path: /data/MLFLOW_S3_ENDPOINT_URL, value: "http://minio:9000"}
+      - {op: add, path: /data/MLFLOW_S3_IGNORE_TLS, value: "true"}
+      - {op: replace, path: /data/RETRAIN_CHECK_INTERVAL, value: "120"}
+
+  # Laptop-sized replicas / resources
+  - target: {kind: HorizontalPodAutoscaler, name: "(gateway|hitl-service)"}
+    patch: |-
+      - {op: replace, path: /spec/minReplicas, value: 1}
+  - target: {kind: Deployment, name: "(gateway|hitl-service)"}
+    patch: |-
+      - {op: replace, path: /spec/replicas, value: 1}
+  - target: {kind: Deployment, name: worker}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/containers/0/resources/requests, value: {cpu: 250m, memory: 512Mi}}
+  - target: {kind: Deployment, name: trainer}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/containers/0/resources/requests, value: {cpu: 500m, memory: 2Gi}}
+      - {op: replace, path: /spec/template/spec/containers/0/resources/limits, value: {cpu: "2", memory: 6Gi}}
+  - target: {kind: PersistentVolumeClaim}
+    patch: |-
+      - {op: replace, path: /spec/resources/requests/storage, value: 5Gi}
+
+  # Reach the entry points on localhost (Docker Desktop maps LoadBalancer services to localhost)
+  - target: {kind: Service, name: "(gateway|hitl-service|grafana)"}
+    patch: |-
+      - {op: add, path: /spec/type, value: LoadBalancer}

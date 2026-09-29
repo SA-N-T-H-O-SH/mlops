@@ -1,0 +1,12 @@
+# Encrypted gp3 volumes via the EBS CSI driver (installed as an EKS add-on by eksctl-cluster.yaml)
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete   # volumes go away with the cluster (Prometheus data, dataset cache)
+parameters:
+  type: gp3
+  encrypted: "true"

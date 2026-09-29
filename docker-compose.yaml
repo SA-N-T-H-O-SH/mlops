@@ -1,4 +1,31 @@
-version: '3.8'
+# Local stack. Scale inference with:  docker compose up -d --scale worker=3
+# Start the camera simulator with:     docker compose --profile simulator up -d
+#
+# Base model: Santhosh's trained 14-class weights in LatestModel/wildlife_detector.pt; on first run
+# the model-seed job registers them as the production model (v1) in MinIO.
+
+x-app-image: &app-image
+  image: wildlife-base:latest
+  build:
+    context: .
+    dockerfile: Service/Dockerfile
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://postgres:postgres@db:5432/wildlife
+  S3_ENDPOINT_URL: http://minio:9000
+  S3_BUCKET: wildlife-images
+  MINIO_ACCESS_KEY: minioadmin
+  MINIO_SECRET_KEY: minioadmin
+  REDIS_URL: redis://redis:6379/0
+  QUEUE_NAME: wildlife_ingestion_queue
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+  # Wildlife model class IDs that alert (fox, rabbit, moose, wolf, bear, elephant,
+  # leopard, tiger, wild_boar, monkey). person/dog/cow/goat are stored but never alert.
+  Target_Classes: "0,1,2,4,5,6,7,8,9,10"
+  UNCERTAINTY_MIN: "0.60"
+  UNCERTAINTY_MAX: "0.75"
+  RETRAIN_THRESHOLD: "50"
+  EVAL_WINDOW_HOURS: "168"
 
 services:
   db:
@@ -21,8 +48,11 @@ services:
   redis:
     image: redis:7-alpine
     container_name: wildlife-redis
+    command: redis-server --appendonly yes   # the frame stream survives restarts
     ports:
       - "6379:6379"
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -48,130 +78,166 @@ services:
       retries: 5
 
   mlflow:
-    image: wildlife-base:latest
-    build:
-      context: .
-      dockerfile: Service/Dockerfile
+    <<: *app-image
     container_name: wildlife-mlflow
-    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:////mlflow/mlflow.db --default-artifact-root s3://wildlife-images/mlflow
+    # Runs in PostgreSQL (database "mlflow"); artifacts proxied by the server into MinIO
+    # (list form: a folded multi-line string would keep the newlines and drop the flags)
+    command:
+      - sh
+      - -c
+      - >-
+        python -m Service.ensure_database mlflow &&
+        exec mlflow server --host 0.0.0.0 --port 5000
+        --backend-store-uri postgresql://postgres:postgres@db:5432/mlflow
+        --artifacts-destination s3://wildlife-images/mlflow --serve-artifacts
     environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/wildlife
       AWS_ACCESS_KEY_ID: minioadmin
       AWS_SECRET_ACCESS_KEY: minioadmin
       MLFLOW_S3_ENDPOINT_URL: http://minio:9000
       MLFLOW_S3_IGNORE_TLS: "true"
     ports:
       - "5000:5000"
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  model-seed:
+    <<: *app-image
+    container_name: wildlife-model-seed
+    # Registers LatestModel/wildlife_detector.pt (Santhosh's 14-class model) as production if the registry is empty
+    command: python Service/upload_model_to_minio.py --if-empty LatestModel/wildlife_detector.pt
+    environment:
+      <<: *app-env
     volumes:
-      - mlflow_data:/mlflow
+      - ./LatestModel:/app/LatestModel:ro
     depends_on:
       minio:
         condition: service_healthy
 
   gateway:
-    image: wildlife-base:latest
-    build:
-      context: .
-      dockerfile: Service/Dockerfile
+    <<: *app-image
     container_name: wildlife-gateway
+    # one process per container so Prometheus counters are consistent; scale replicas instead
     command: uvicorn Service.app:app --host 0.0.0.0 --port 8000
     environment:
-      DATABASE_URL: postgresql://postgres:postgres@db:5432/wildlife
-      MINIO_ENDPOINT: minio:9000
-      MINIO_ACCESS_KEY: minioadmin
-      MINIO_SECRET_KEY: minioadmin
-      MINIO_BUCKET: wildlife-images
-      REDIS_URL: redis://redis:6379/0
-      QUEUE_NAME: wildlife_ingestion_queue
-      AWS_ACCESS_KEY_ID: minioadmin
-      AWS_SECRET_ACCESS_KEY: minioadmin
-      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
-      MLFLOW_S3_IGNORE_TLS: "true"
-      MLFLOW_TRACKING_URI: http://mlflow:5000
+      <<: *app-env
       CAMERA_TOKENS: cam_secret_token_default
     ports:
       - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     depends_on:
-      db:
-        condition: service_healthy
       redis:
         condition: service_healthy
       minio:
         condition: service_healthy
 
   worker:
-    image: wildlife-base:latest
-    build:
-      context: .
-      dockerfile: Service/Dockerfile
-    container_name: wildlife-worker
+    <<: *app-image
+    # no container_name: scale with --scale worker=N (Prometheus discovers every replica)
     command: python Service/worker.py
     environment:
-      DATABASE_URL: postgresql://postgres:postgres@db:5432/wildlife
-      MINIO_ENDPOINT: minio:9000
-      MINIO_ACCESS_KEY: minioadmin
-      MINIO_SECRET_KEY: minioadmin
-      MINIO_BUCKET: wildlife-images
-      REDIS_URL: redis://redis:6379/0
-      QUEUE_NAME: wildlife_ingestion_queue
-      Target_Classes: "0,1,2,3,4,5,6"
-      YOLO_MODEL_NAME: models/wildlife_detector.pt
-      WORKER_POLL_INTERVAL: 0.1
+      <<: *app-env
+      ALERT_COOLDOWN: "30"
+      CONFIDENCE_THRESHOLD: "0.5"
+      MODEL_POLL_INTERVAL: "15"
+      WORKER_METRICS_PORT: "9100"
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+      model-seed:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  trainer:
+    <<: *app-image
+    container_name: wildlife-trainer
+    command: python Service/trainer.py
+    environment:
+      <<: *app-env
+      TRAIN_DEVICE: cpu
+      AUTO_RETRAIN_ENABLED: "true"
+      RETRAIN_CHECK_INTERVAL: "300"
+      RETRAIN_COOLDOWN_HOURS: "6"
+      PERFORMANCE_F1_THRESHOLD: "0.6"
+      PROMOTION_TOLERANCE: "0.0"
+      TRAINER_METRICS_PORT: "9101"
+      BASE_DATASET_DIR: data/merged
+    volumes:
+      # Santhosh's merged dataset (prepare_dataset.py) for replay; optional
+      - ./data/merged:/app/data/merged:ro
+    shm_size: "1gb"   # PyTorch dataloader workers
+    depends_on:
+      db:
+        condition: service_healthy
+      model-seed:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  hitl-service:
+    <<: *app-image
+    container_name: wildlife-console
+    command: uvicorn Service.hitl_app:app --host 0.0.0.0 --port 8001
+    environment:
+      <<: *app-env
+      CONSOLE_USERNAME: admin
+      CONSOLE_PASSWORD: admin
+      CONSOLE_SESSION_SECRET: local-dev-only-change-me
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      db:
+        condition: service_healthy
       minio:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   simulator:
-    image: wildlife-base:latest
-    build:
-      context: .
-      dockerfile: Service/Dockerfile
+    <<: *app-image
     container_name: wildlife-simulator
     profiles:
       - simulator
     command: python simulator/camera_simulator.py
     environment:
       GATEWAY_URL: http://gateway:8000/ingest
-      FRAME_INTERVAL: 2.0
+      FRAME_INTERVAL: "2.0"
       VIDEO_SOURCE: dataset
       DATASET_DIR: data/test/images
       CAMERA_TOKEN: cam_secret_token_default
+      CAMERA_ID: sim-cam-01
       HEADLESS: "true"
+    volumes:
+      - ./data:/app/data:ro
+    ports:
+      - "8003:8003"
     depends_on:
       gateway:
-        condition: service_started
-  hitl-service:
-    image: wildlife-base:latest
-    build:
-      context: .
-      dockerfile: Service/Dockerfile
-    container_name: wildlife-hitl
-    command: uvicorn Service.hitl_app:app --host 0.0.0.0 --port 8001
-    environment:
-      DATABASE_URL: postgresql://postgres:postgres@db:5432/wildlife
-      MINIO_ENDPOINT: minio:9000
-      MINIO_ACCESS_KEY: minioadmin
-      MINIO_SECRET_KEY: minioadmin
-      MINIO_BUCKET: wildlife-images
-      REDIS_URL: redis://redis:6379/0
-      UNCERTAINTY_MIN: 0.60
-      UNCERTAINTY_MAX: 0.75
-    ports:
-      - "8001:8001"
-    depends_on:
-      db:
-        condition: service_healthy
-      minio:
         condition: service_healthy
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v2.53.0
     container_name: wildlife-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
     volumes:
-      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      - prometheus_data:/prometheus
     ports:
       - "9090:9090"
     depends_on:
@@ -179,32 +245,41 @@ services:
       - hitl-service
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:11.1.0
     container_name: wildlife-grafana
     environment:
       - GF_SECURITY_ADMIN_USER=admin
       - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/system_operations.json
     volumes:
-      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources
-      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards
-      - ./monitoring/grafana/dashboards/mlops_dashboard.json:/var/lib/grafana/dashboards/mlops_dashboard.json
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
       - "3000:3000"
     depends_on:
       - prometheus
 
   redis-exporter:
-    image: oliver006/redis_exporter:latest
+    image: oliver006/redis_exporter:v1.62.0
     container_name: wildlife-redis-exporter
     environment:
       - REDIS_ADDR=redis://redis:6379
-    ports:
-      - "9121:9121"
+      - REDIS_EXPORTER_CHECK_STREAMS=wildlife_ingestion_queue*
     depends_on:
       redis:
         condition: service_healthy
 
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.15.0
+    container_name: wildlife-postgres-exporter
+    environment:
+      - DATA_SOURCE_NAME=postgresql://postgres:postgres@db:5432/wildlife?sslmode=disable
+    depends_on:
+      db:
+        condition: service_healthy
+
 volumes:
   postgres_data:
+  redis_data:
   minio_data:
-  mlflow_data:
+  prometheus_data:

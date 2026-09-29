@@ -83,5 +83,15 @@ mlartifacts/
 .DS_Store
 Thumbs.db
 
-# Kubernetes secrets (real values) — commit k8s/secrets.example.yaml instead
+# Merged training dataset (prepare_dataset.py) - large, shared outside git
+data/merged/
+data/labels_backup_original/
+
+# Model weights live in the S3/MinIO model registry, not in git
+LatestModel/
+models/cache/
+
+# Secrets: commit only the *.example files
 k8s/secrets.yaml
+k8s/overlays/*/secrets.env
+deploy/aws/.build/

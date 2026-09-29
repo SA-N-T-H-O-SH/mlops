@@ -1,10 +1,38 @@
+"""
+Retraining pipeline executed by the trainer service for one RetrainJob.
+
+ 1. Resolve the base model   'auto' = current production version (Santhosh's 14-class model until a
+                             retrain is promoted) or a specific registry version. The 14 classes of
+                             data/data.yaml are fixed: retraining never adds, removes or reorders classes.
+ 2. Build the dataset        human (HITL) labels + a replay sample of the base dataset (data/merged,
+                             or synced from S3) so the model learns new cases without forgetting old ones.
+ 3. Baseline                 score the production model on the same validation set.
+ 4. Fine-tune                live progress is written to the job row (visible from every console replica).
+ 5. Gate                     same 14 classes and mAP50 >= production - PROMOTION_TOLERANCE.
+ 6. Register + promote       candidate goes to the registry; promoted automatically if the gate passes
+                             and auto_promote is on. Workers hot-reload it within MODEL_POLL_INTERVAL.
+Everything is logged to MLflow when the tracking server is reachable.
+"""
+import hashlib
+import json
 import os
+import random
 import shutil
+import socket
+import tempfile
 import time
+import traceback
+from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
-import numpy as np
+
 from PIL import Image
-import yaml
+
+from Service.config_utils import get_env_with_fallback
+from Service.db import HumanAnnotation, RetrainJob, SessionLocal
+from Service.model_registry import DEFAULT_PARAMS, ModelRegistry, expected_class_names, model_class_names
+from Service.storage import MinIOStorage
+
 try:
     from ultralytics import YOLO
 except ImportError:
@@ -12,366 +40,336 @@ except ImportError:
 
 try:
     import mlflow
-    import mlflow.pytorch
 except ImportError:
     mlflow = None
 
-import json
 
-from Service.storage import MinIOStorage
-from Service.db import SessionLocal, HumanAnnotation, RetrainLog
-from Service.config_utils import get_env_with_fallback
 
-# Global Real-Time Retraining Progress State Tracker
-RETRAIN_PROGRESS = {
-    "is_running": False,
-    "progress_pct": 0.0,
-    "current_epoch": 0,
-    "total_epochs": 0,
-    "status_msg": "Idle",
-    "logs": [],
-    "metrics": {}
-}
+class JobCancelled(Exception):
+    pass
 
-def get_retrain_progress():
-    return dict(RETRAIN_PROGRESS)
 
-def ensure_training_dataset():
-    """Checks if a dataset exists. If not, queries HumanAnnotations. If none, generates mock dataset."""
-    dataset_yaml = Path("temp_dataset/data.yaml")
-    
-    # If a real dataset already exists at root or data, use it
-    if os.path.exists("train/images") and os.path.exists("valid/images") and os.path.exists("data/data.yaml"):
-        print("📁 Found existing real training dataset. Using it for retraining.")
-        return str(Path("data/data.yaml").absolute())
-        
-    print("📁 Checking for Human Annotations in Database...")
-    db = SessionLocal()
-    try:
-        annotations = db.query(HumanAnnotation).all()
-        if annotations and len(annotations) > 0:
-            print(f"✅ Found {len(annotations)} human annotations. Building dynamic HITL dataset...")
-            
-            # Extract unique species names dynamically
-            unique_species = sorted(list(set(ann.species for ann in annotations if ann.species)))
-            if not unique_species:
-                unique_species = ["animal"]
-            species_to_id = {sp: idx for idx, sp in enumerate(unique_species)}
+class JobReporter:
+    """Writes progress, logs and heartbeats of a job to the database"""
 
-            dirs = [
-                "temp_dataset/train/images", "temp_dataset/train/labels",
-                "temp_dataset/val/images", "temp_dataset/val/labels"
-            ]
-            for d in dirs:
-                os.makedirs(d, exist_ok=True)
+    def __init__(self, job_id):
+        self.job_id = job_id
 
-            storage = MinIOStorage()
-            for i, ann in enumerate(annotations):
-                split = "train" if i % 5 != 0 else "val"  # 80/20 split
-                ext = os.path.splitext(ann.s3_key)[1] or ".jpg"
-                img_name = f"human_ann_{ann.id}{ext}"
-                local_img_path = f"temp_dataset/{split}/images/{img_name}"
-
-                storage.download_file(ann.s3_key, local_img_path)
-
-                # Parse pixel bbox [x1, y1, x2, y2] and convert to YOLO normalized format [xc, yc, bw, bh]
-                cls_id = species_to_id.get(ann.species, 0)
-                try:
-                    img = Image.open(local_img_path)
-                    w, h = img.size
-                    bbox = json.loads(ann.bbox) if ann.bbox else [50, 50, w - 50, h - 50]
-                    if isinstance(bbox[0], list):
-                        bbox = bbox[0]
-                    x1, y1, x2, y2 = bbox
-                    xc = ((x1 + x2) / 2.0) / w
-                    yc = ((y1 + y2) / 2.0) / h
-                    bw = abs(x2 - x1) / w
-                    bh = abs(y2 - y1) / h
-                except Exception:
-                    xc, yc, bw, bh = 0.5, 0.5, 0.3, 0.3
-
-                label_path = f"temp_dataset/{split}/labels/human_ann_{ann.id}.txt"
-                with open(label_path, "w") as f:
-                    f.write(f"{cls_id} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}\n")
-
-            data_config = {
-                "train": str(Path("temp_dataset/train/images").absolute()),
-                "val": str(Path("temp_dataset/val/images").absolute()),
-                "nc": len(unique_species),
-                "names": unique_species
-            }
-            with open(dataset_yaml, "w") as f:
-                yaml.dump(data_config, f, default_flow_style=False)
-
-            print(f"✅ Dynamic HITL dataset generated with species: {unique_species}")
-            return str(dataset_yaml.absolute())
-    except Exception as e:
-        print(f"⚠️ Error querying HumanAnnotations: {e}")
-    finally:
-        db.close()
-        
-    if dataset_yaml.exists():
-        print("📁 Found existing mock dataset. Using it.")
-        return str(dataset_yaml.absolute())
-
-    print("📁 Creating a mock dataset for testing the automated retraining loop...")
-    
-    # Create directory structure
-    dirs = [
-        "temp_dataset/train/images",
-        "temp_dataset/train/labels",
-        "temp_dataset/val/images",
-        "temp_dataset/val/labels",
-        "temp_dataset/test/images",
-        "temp_dataset/test/labels"
-    ]
-    for d in dirs:
-        os.makedirs(d, exist_ok=True)
-        
-    # Generate 5 dummy image files and bounding box labels
-    for split in ["train", "val", "test"]:
-        count = 3 if split != "train" else 5
-        for i in range(count):
-            img_array = np.zeros((480, 640, 3), dtype=np.uint8)
-            img_array[:, :, 1] = np.random.randint(60, 150)
-            img_array[:, :, 0] = np.random.randint(10, 50)
-            img = Image.fromarray(img_array)
-            img.save(f"temp_dataset/{split}/images/frame_{i}.jpg")
-            
-            with open(f"temp_dataset/{split}/labels/frame_{i}.txt", "w") as f:
-                f.write("0 0.5 0.5 0.2 0.3\n")
-                
-    data_config = {
-        "train": str(Path("temp_dataset/train/images").absolute()),
-        "val": str(Path("temp_dataset/val/images").absolute()),
-        "test": str(Path("temp_dataset/test/images").absolute()),
-        "nc": 1,
-        "names": ["elephant"]
-    }
-    
-    with open(dataset_yaml, "w") as f:
-        yaml.dump(data_config, f, default_flow_style=False)
-        
-    print("✅ Mock dataset generated successfully.")
-    return str(dataset_yaml.absolute())
-
-def run_automated_retraining(hyperparams: dict = None):
-    """
-    Executes automated model fine-tuning workflow with custom hyperparameters and DVC versioning:
-    1. Downloads human-annotated ground truth images & labels
-    2. Constructs a standard YOLO dataset
-    3. Runs fine-tuning using Ultralytics YOLO with hyperparameter tuning inputs
-    4. Logs training metrics to MLflow tracking server
-    5. Saves updated weights locally, tracks via DVC, and uploads to MinIO
-    """
-    global RETRAIN_PROGRESS
-    if hyperparams is None:
-        hyperparams = {}
-
-    epochs = int(hyperparams.get("epochs", 5))
-    batch_size = int(hyperparams.get("batch_size", 8))
-    lr0 = float(hyperparams.get("lr0", 0.01))
-    optimizer = str(hyperparams.get("optimizer", "AdamW"))
-
-    RETRAIN_PROGRESS["is_running"] = True
-    RETRAIN_PROGRESS["progress_pct"] = 0.0
-    RETRAIN_PROGRESS["current_epoch"] = 0
-    RETRAIN_PROGRESS["total_epochs"] = epochs
-    RETRAIN_PROGRESS["status_msg"] = "Initializing training pipeline..."
-    RETRAIN_PROGRESS["logs"] = [f"🚀 Retraining started with params: epochs={epochs}, batch={batch_size}, lr0={lr0}, optimizer={optimizer}"]
-    RETRAIN_PROGRESS["metrics"] = {}
-
-    print("\n🔄 Starting automated model retraining sequence...", flush=True)
-    
-    try:
-        # 1. Setup MLflow Connection
-        mlflow_uri = get_env_with_fallback("MLFLOW_TRACKING_URI", "http://mlflow:5000")
-        try:
-            mlflow.set_tracking_uri(mlflow_uri)
-            mlflow.set_experiment("Wildlife_Intrusion_Detector")
-        except Exception as mlflow_err:
-            print(f"⚠️ MLflow tracking notice: {mlflow_err}")
-
-        # 2. Prepare Data
-        data_yaml_path = ensure_training_dataset()
-
-        # 3. Load Model
-        model_name = get_env_with_fallback("YOLO_MODEL_NAME", "yolov8n.pt")
-        local_weights = "models/wildlife_detector.pt"
-        
-        if YOLO is None:
-            RETRAIN_PROGRESS["logs"].append("[RETRAIN] Notice: 'ultralytics' package is not installed. Running simulated training progress...")
-            for ep in range(1, epochs + 1):
-                time.sleep(0.2)
-                pct = round((ep / epochs) * 100, 1)
-                RETRAIN_PROGRESS["current_epoch"] = ep
-                RETRAIN_PROGRESS["progress_pct"] = pct
-                RETRAIN_PROGRESS["logs"].append(f"[SIMULATED] Epoch {ep}/{epochs} ({pct}%) completed.")
-            RETRAIN_PROGRESS["progress_pct"] = 100.0
-            RETRAIN_PROGRESS["is_running"] = False
-            RETRAIN_PROGRESS["status_msg"] = "Simulated retraining completed successfully."
-            print("✅ Simulated retraining finished.", flush=True)
-            return
-
-        # Check MinIO storage first for existing model weights before training
-        minio_object_key = "models/wildlife_detector.pt"
-        storage = MinIOStorage()
-        model_loaded = False
-
-        try:
-            print(f"🔍 Checking MinIO storage for base model: s3://{storage.bucket_name}/{minio_object_key}...")
-            downloaded = storage.download_file(minio_object_key, local_weights)
-            if downloaded and os.path.exists(local_weights):
-                print(f"✅ Loaded base model weights from MinIO: {minio_object_key}")
-                model = YOLO(local_weights)
-                model_loaded = True
-        except Exception as minio_err:
-            print(f"⚠️ MinIO check notice during retrain initialization: {minio_err}")
-
-        if not model_loaded:
-            if os.path.exists(local_weights):
-                print(f"🔄 Fine-tuning from existing local weights: {local_weights}")
-                model = YOLO(local_weights)
-                model_loaded = True
-
-        if not model_loaded:
-            print(f"[FALLBACK] Model not found in MinIO or local path. Downloading base pretrained weights: {model_name}")
-            model = YOLO(model_name)
-
-        # Register callback for live epoch progress tracking
-        def on_train_epoch_end(trainer):
-            epoch = trainer.epoch + 1
-            tot = trainer.epochs
-            pct = round((epoch / tot) * 100, 1)
-            RETRAIN_PROGRESS["current_epoch"] = epoch
-            RETRAIN_PROGRESS["total_epochs"] = tot
-            RETRAIN_PROGRESS["progress_pct"] = pct
-            log_entry = f"Epoch {epoch}/{tot} ({pct}%) completed."
-            RETRAIN_PROGRESS["logs"].append(log_entry)
-            print(f"[RETRAIN] {log_entry}", flush=True)
-
-        try:
-            model.add_callback("on_train_epoch_end", on_train_epoch_end)
-        except Exception:
-            pass
-
-        start_time = time.time()
-
-        # Execute YOLO Training
-        try:
-            with mlflow.start_run() as run:
-                mlflow.log_param("epochs", epochs)
-                mlflow.log_param("batch_size", batch_size)
-                mlflow.log_param("lr0", lr0)
-                mlflow.log_param("optimizer", optimizer)
-                mlflow.log_param("base_model", model_name)
-
-                results = model.train(
-                    data=data_yaml_path,
-                    epochs=epochs,
-                    imgsz=640,
-                    batch=batch_size,
-                    lr0=lr0,
-                    optimizer=optimizer,
-                    device="cpu",
-                    project="runs",
-                    name="wildlife_retrain",
-                    exist_ok=True,
-                    verbose=False
-                )
-
-                metrics = model.val(data=data_yaml_path, verbose=False)
-                mAP50 = float(metrics.box.map50)
-                mAP95 = float(metrics.box.map)
-                precision = float(metrics.box.mp)
-                recall = float(metrics.box.mr)
-
-                mlflow.log_metric("mAP_50", mAP50)
-                mlflow.log_metric("mAP_50_95", mAP95)
-                mlflow.log_metric("precision", precision)
-                mlflow.log_metric("recall", recall)
-                mlflow.log_metric("training_duration_sec", time.time() - start_time)
-
-                RETRAIN_PROGRESS["metrics"] = {
-                    "mAP50": round(mAP50, 4),
-                    "precision": round(precision, 4),
-                    "recall": round(recall, 4)
-                }
-
-                best_weights_path = Path("runs/wildlife_retrain/weights/best.pt")
-                if best_weights_path.exists():
-                    mlflow.log_artifact(str(best_weights_path), artifact_path="weights")
-                    os.makedirs("models", exist_ok=True)
-                    shutil.copy2(best_weights_path, "models/wildlife_detector.pt")
-                    print("💾 Saved weights to local canonical path: models/wildlife_detector.pt")
-
-                    # Upload to MinIO
-                    try:
-                        storage = MinIOStorage()
-                        storage.upload_file("models/wildlife_detector.pt", "models/latest.pt")
-                        print("📤 Uploaded latest weights to MinIO.")
-                    except Exception as s3_err:
-                        print(f"⚠️ MinIO upload note: {s3_err}")
-        except Exception as train_err:
-            # Fallback execution if MLflow server is unreachable
-            print(f"⚠️ Retraining fallback mode: {train_err}")
-            results = model.train(
-                data=data_yaml_path,
-                epochs=epochs,
-                imgsz=640,
-                batch=batch_size,
-                lr0=lr0,
-                optimizer=optimizer,
-                device="cpu",
-                project="runs",
-                name="wildlife_retrain",
-                exist_ok=True,
-                verbose=False
-            )
-            best_weights_path = Path("runs/wildlife_retrain/weights/best.pt")
-            if best_weights_path.exists():
-                os.makedirs("models", exist_ok=True)
-                shutil.copy2(best_weights_path, "models/wildlife_detector.pt")
-
-        # 4. Track Dataset & Model Artifacts via DVC
-        try:
-            print("📦 Versioning dataset & model artifacts with DVC...")
-            import subprocess
-            subprocess.run(["python", "-m", "dvc", "add", "temp_dataset"], check=False)
-            subprocess.run(["python", "-m", "dvc", "commit", "-f"], check=False)
-            RETRAIN_PROGRESS["logs"].append("📦 DVC dataset versioning complete.")
-            print("✅ DVC dataset versioning complete.")
-        except Exception as dvc_err:
-            print(f"⚠️ DVC tracking note: {dvc_err}")
-
-        # 5. Log Retrain Activity to Database
+    def update(self, log=None, **fields):
         db = SessionLocal()
         try:
-            log_entry = RetrainLog(
-                epochs=epochs,
-                batch_size=batch_size,
-                optimizer=optimizer,
-                metrics_json=json.dumps(RETRAIN_PROGRESS["metrics"])
-            )
-            db.add(log_entry)
+            job = db.get(RetrainJob, self.job_id)
+            for key, value in fields.items():
+                setattr(job, key, value)
+            if log:
+                stamped = f"[{datetime.utcnow().strftime('%H:%M:%S')}] {log}"
+                job.logs = ((job.logs or "") + stamped + "\n")[-20000:]
+                print(f"[RETRAIN #{self.job_id}] {log}", flush=True)
+            job.heartbeat_at = datetime.utcnow()
             db.commit()
-            print("💾 RetrainLog saved to database.")
-        except Exception as db_err:
-            print(f"⚠️ DB RetrainLog save error: {db_err}")
+            return bool(job.cancel_requested)
         finally:
             db.close()
 
-        RETRAIN_PROGRESS["progress_pct"] = 100.0
-        RETRAIN_PROGRESS["status_msg"] = "Retraining completed successfully!"
-        RETRAIN_PROGRESS["logs"].append("🎉 Retraining run completed successfully!")
-        print("✅ Automated retraining sequence finished successfully.\n")
 
-    except Exception as err:
-        RETRAIN_PROGRESS["status_msg"] = f"Error: {err}"
-        RETRAIN_PROGRESS["logs"].append(f"❌ Retraining failed: {err}")
-        print(f"❌ Retraining error: {err}")
+def _split_for(key, val_ratio=0.2):
+    """Deterministic split so a frame never moves between train and val across retrains"""
+    return "val" if int(hashlib.md5(key.encode()).hexdigest(), 16) % 100 < val_ratio * 100 else "train"
+
+
+def _list_images(folder):
+    folder = Path(folder)
+    if not folder.exists():
+        return []
+    return sorted(str(p.resolve()) for p in folder.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"})
+
+
+def locate_base_dataset(storage, reporter):
+    """data/merged from Santhosh's prepare_dataset.py: local folder (compose mounts ./data),
+    otherwise synced from s3://<bucket>/<BASE_DATASET_S3_PREFIX> (EKS)."""
+    local = Path(get_env_with_fallback("BASE_DATASET_DIR", "data/merged"))
+    if (local / "train" / "images").exists():
+        return local
+    prefix = get_env_with_fallback("BASE_DATASET_S3_PREFIX", "datasets/merged/")
+    cache = Path(get_env_with_fallback("DATASET_CACHE_DIR", "/tmp/wildlife-datasets")) / "merged"
+    try:
+        count = storage.download_prefix(prefix, str(cache))
+        if (cache / "train" / "images").exists():
+            reporter.update(log=f"Synced base dataset from s3 prefix '{prefix}' ({count} new files)")
+            return cache
+    except Exception as e:
+        reporter.update(log=f"Base dataset sync skipped: {e}")
+    return None
+
+
+def build_hitl_dataset(storage, names, work_dir, reporter):
+    """Human ground truth -> YOLO images/labels under work_dir/hitl/{train,val}"""
+    db = SessionLocal()
+    try:
+        annotations = db.query(HumanAnnotation).all()
     finally:
-        RETRAIN_PROGRESS["is_running"] = False
+        db.close()
+
+    by_frame = {}
+    skipped = 0
+    for ann in annotations:
+        if ann.species not in names:
+            skipped += 1
+            continue
+        by_frame.setdefault(ann.s3_key, []).append(ann)
+
+    counts = {"train": 0, "val": 0}
+    for s3_key, anns in by_frame.items():
+        split = _split_for(s3_key)
+        stem = hashlib.md5(s3_key.encode()).hexdigest()[:16]
+        img_path = work_dir / "hitl" / split / "images" / f"{stem}{Path(s3_key).suffix or '.jpg'}"
+        img_path.parent.mkdir(parents=True, exist_ok=True)
+        if not storage.download_file(s3_key, str(img_path)):
+            continue
+        with Image.open(img_path) as img:
+            w, h = img.size
+        lines = []
+        for ann in anns:
+            try:
+                x1, y1, x2, y2 = [float(v) for v in json.loads(ann.bbox)[:4]]
+            except Exception:
+                continue
+            x1, x2 = sorted((max(0, min(x1, w)), max(0, min(x2, w))))
+            y1, y2 = sorted((max(0, min(y1, h)), max(0, min(y2, h))))
+            if x2 - x1 < 2 or y2 - y1 < 2:
+                continue
+            lines.append(f"{names.index(ann.species)} {(x1 + x2) / 2 / w:.6f} {(y1 + y2) / 2 / h:.6f} "
+                         f"{(x2 - x1) / w:.6f} {(y2 - y1) / h:.6f}")
+        label_path = work_dir / "hitl" / split / "labels" / f"{stem}.txt"
+        label_path.parent.mkdir(parents=True, exist_ok=True)
+        label_path.write_text("\n".join(lines) + ("\n" if lines else ""))
+        counts[split] += 1
+
+    reporter.update(log=f"HITL dataset: {counts['train']} train / {counts['val']} val frames "
+                        f"({skipped} labels with unknown species skipped)")
+    return counts
+
+
+def build_dataset(storage, names, params, work_dir, reporter):
+    hitl = build_hitl_dataset(storage, names, work_dir, reporter)
+    base = locate_base_dataset(storage, reporter)
+
+    hitl_train = _list_images(work_dir / "hitl" / "train" / "images")
+    hitl_val = _list_images(work_dir / "hitl" / "val" / "images")
+    base_train = _list_images(base / "train" / "images") if base else []
+    base_val = _list_images(base / "valid" / "images") if base else []
+
+    # Without a base validation set, make sure the human labels still provide one
+    if not base_val and not hitl_val and len(hitl_train) >= 2:
+        n_val = max(1, len(hitl_train) // 5)
+        hitl_train, hitl_val = hitl_train[:-n_val], hitl_train[-n_val:]
+        reporter.update(log=f"No base dataset: holding out {n_val} human-labelled frame(s) for validation")
+
+    rng = random.Random(42)
+    replay = int(params["replay_max_images"])
+    if len(base_train) > replay:
+        base_train = rng.sample(base_train, replay)
+    if len(base_val) > max(replay // 4, 200):
+        base_val = rng.sample(base_val, max(replay // 4, 200))
+
+    # Oversample the (usually few) human-corrected frames so they matter next to the replay set
+    oversample = max(1, min(10, len(base_train) // max(len(hitl_train), 1) // 5)) if hitl_train else 1
+    train = hitl_train * oversample + base_train
+    val = hitl_val + base_val
+    if not train or not val:
+        raise RuntimeError("Not enough training data: need human labels and/or the base dataset "
+                           "(data/merged locally, or BASE_DATASET_S3_PREFIX in object storage).")
+
+    (work_dir / "train.txt").write_text("\n".join(train) + "\n")
+    (work_dir / "val.txt").write_text("\n".join(val) + "\n")
+    data_yaml = work_dir / "data.yaml"
+    data_yaml.write_text(json.dumps({"train": str(work_dir / "train.txt"), "val": str(work_dir / "val.txt"),
+                                     "nc": len(names), "names": names}))
+    stats = {"hitl_train": len(hitl_train), "hitl_val": len(hitl_val), "hitl_oversample": oversample,
+             "base_train": len(base_train), "base_val": len(base_val), "base_dataset": str(base) if base else None}
+    reporter.update(log=f"Dataset ready: {len(train)} train / {len(val)} val images {stats}")
+    return str(data_yaml), stats
+
+
+def resolve_base_model(registry, base_model, reporter, work_dir):
+    """Returns (local_weights, resolved_version_or_name)"""
+    if base_model in (None, "", "auto"):
+        pointer = registry.get_production()
+        if not pointer:
+            raise RuntimeError("No production model in the registry. Seed it with Service/upload_model_to_minio.py")
+        version = pointer["version"]
+        reporter.update(log=f"Base model: auto -> current production {version}")
+        return registry.download(version), version
+    reporter.update(log=f"Base model: registry version {base_model}")
+    return registry.download(base_model), base_model
+
+
+def _metrics(result):
+    box = result.box
+    precision, recall = float(box.mp), float(box.mr)
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return {"mAP50": round(float(box.map50), 4), "mAP50_95": round(float(box.map), 4),
+            "precision": round(precision, 4), "recall": round(recall, 4), "f1": round(f1, 4)}
+
+
+def _mlflow_run(job_id):
+    if mlflow is None:
+        return nullcontext(None)
+    uri = get_env_with_fallback("MLFLOW_TRACKING_URI", "http://mlflow:5000")
+    try:
+        host = uri.split("://", 1)[-1].split("/", 1)[0]
+        h, p = (host.split(":") + ["80"])[:2]
+        socket.create_connection((h, int(p)), timeout=2).close()
+        mlflow.set_tracking_uri(uri)
+        mlflow.set_experiment("Wildlife_Intrusion_Detector")
+        return mlflow.start_run(run_name=f"retrain-job-{job_id}")
+    except Exception as e:
+        print(f"⚠️ MLflow unavailable, continuing without tracking: {e}")
+        return nullcontext(None)
+
+
+def run_retraining(job_id):
+    reporter = JobReporter(job_id)
+    db = SessionLocal()
+    try:
+        job = db.get(RetrainJob, job_id)
+        params = {**DEFAULT_PARAMS, **json.loads(job.params_json or "{}")}
+        base_model, auto_promote = job.base_model, job.auto_promote
+    finally:
+        db.close()
+
+    if YOLO is None:
+        reporter.update(status="failed", status_msg="ultralytics not installed", finished_at=datetime.utcnow())
+        return
+
+    work_dir = Path(tempfile.mkdtemp(prefix=f"retrain-{job_id}-"))
+    started = time.time()
+    try:
+        reporter.update(status="running", started_at=datetime.utcnow(), status_msg="Preparing data",
+                        total_epochs=int(params["epochs"]), worker=socket.gethostname(),
+                        log=f"Retraining started with params {params}")
+        storage = MinIOStorage()
+        registry = ModelRegistry(storage)
+        names = expected_class_names()
+
+        weights, resolved = resolve_base_model(registry, base_model, reporter, work_dir)
+        reporter.update(resolved_base_version=resolved)
+        data_yaml, data_stats = build_dataset(storage, names, params, work_dir, reporter)
+
+        # Baseline: current production model on the same validation data
+        baseline = {}
+        pointer = registry.get_production()
+        if pointer:
+            reporter.update(status_msg="Scoring production baseline")
+            prod = YOLO(registry.download(pointer["version"]))
+            baseline = _metrics(prod.val(data=data_yaml, verbose=False, plots=False,
+                                         project=str(work_dir), name="baseline"))
+            baseline["version"] = pointer["version"]
+            reporter.update(baseline_metrics_json=json.dumps(baseline),
+                            log=f"Production baseline {pointer['version']}: {baseline}")
+
+        model = YOLO(weights)
+
+        def on_epoch_end(trainer):
+            epoch, total = trainer.epoch + 1, trainer.epochs
+            loss = getattr(trainer, "tloss", None)
+            loss_txt = f", loss={float(loss.sum()):.4f}" if loss is not None and hasattr(loss, "sum") else ""
+            cancel = reporter.update(current_epoch=epoch, total_epochs=total,
+                                     progress_pct=round(10 + 80 * epoch / total, 1),
+                                     status_msg=f"Training epoch {epoch}/{total}",
+                                     log=f"Epoch {epoch}/{total} completed{loss_txt}")
+            if cancel:
+                trainer.stop = True
+
+        model.add_callback("on_train_epoch_end", on_epoch_end)
+        device = get_env_with_fallback("TRAIN_DEVICE", "cpu")
+
+        with _mlflow_run(job_id) as run:
+            if run is not None:
+                mlflow.log_params({**params, "base_model": resolved, "job_id": job_id, **data_stats})
+                reporter.update(mlflow_run_id=run.info.run_id)
+
+            reporter.update(status_msg="Training", progress_pct=10.0)
+            results = model.train(
+                data=data_yaml, epochs=int(params["epochs"]), imgsz=int(params["imgsz"]),
+                batch=int(params["batch_size"]), lr0=float(params["lr0"]), optimizer=str(params["optimizer"]),
+                patience=int(params["patience"]), freeze=int(params["freeze"]) or None, device=device,
+                project=str(work_dir), name="train", exist_ok=True, verbose=False, plots=False,
+                workers=get_env_with_fallback("TRAIN_DATALOADER_WORKERS", 2, int),
+            )
+            if reporter.update():  # returns True when a cancel was requested during training
+                raise JobCancelled()
+
+            save_dir = getattr(getattr(model, "trainer", None), "save_dir", None) or results.save_dir
+            best = Path(save_dir) / "weights" / "best.pt"
+            if not best.exists():
+                raise RuntimeError("best.pt not produced by training")
+
+            reporter.update(status_msg="Evaluating candidate", progress_pct=92.0)
+            candidate_model = YOLO(str(best))
+            candidate = _metrics(candidate_model.val(data=data_yaml, verbose=False, plots=False,
+                                                     project=str(work_dir), name="candidate"))
+            reporter.update(metrics_json=json.dumps(candidate), log=f"Candidate metrics: {candidate}")
+
+            # Promotion gate
+            tolerance = get_env_with_fallback("PROMOTION_TOLERANCE", 0.0, float)
+            reasons = []
+            if model_class_names(candidate_model) != names:
+                reasons.append("classes differ from data/data.yaml")
+            # Both the loose (mAP50) and the strict box-quality metric (mAP50-95) must hold up
+            for metric in ("mAP50", "mAP50_95"):
+                if baseline and candidate[metric] < baseline[metric] - tolerance:
+                    reasons.append(f"{metric} {candidate[metric]} < production {baseline[metric]} - {tolerance}")
+            gate_passed = not reasons
+
+            meta = registry.register(
+                str(best), model_class_names(candidate_model), source="retrain", parent_version=resolved,
+                metrics={**candidate, "baseline": baseline, "gate_passed": gate_passed, "gate_reasons": reasons},
+                job_id=job_id, mlflow_run_id=run.info.run_id if run is not None else None,
+                notes=f"Job #{job_id}; {data_stats['hitl_train'] + data_stats['hitl_val']} human-labelled frames")
+
+            promoted = False
+            if gate_passed and auto_promote:
+                registry.promote(meta["version"], promoted_by=f"retrain-job-{job_id}",
+                                 reason=f"auto: mAP50 {candidate['mAP50']} vs {baseline.get('mAP50')}")
+                promoted = True
+
+            if run is not None:
+                mlflow.log_metrics({f"candidate_{k}": v for k, v in candidate.items()})
+                mlflow.log_metrics({f"baseline_{k}": v for k, v in baseline.items() if isinstance(v, (int, float))})
+                mlflow.log_metric("training_duration_sec", time.time() - started)
+                mlflow.set_tags({"model_version": meta["version"], "gate_passed": gate_passed, "deployed": promoted})
+                mlflow.log_artifact(str(best), artifact_path="weights")
+
+        if gate_passed:
+            msg = (f"Model {meta['version']} promoted to production" if promoted
+                   else f"Model {meta['version']} passed the gate (manual promotion required)")
+            status = "succeeded"
+        else:
+            msg = f"Model {meta['version']} rejected by gate: {'; '.join(reasons)}"
+            status = "rejected"
+        reporter.update(status=status, status_msg=msg, candidate_version=meta["version"], promoted=promoted,
+                        progress_pct=100.0, finished_at=datetime.utcnow(), log=msg)
+
+    except JobCancelled:
+        reporter.update(status="cancelled", status_msg="Cancelled by user", finished_at=datetime.utcnow(),
+                        log="Job cancelled")
+    except Exception as err:
+        reporter.update(status="failed", status_msg=f"Error: {err}", finished_at=datetime.utcnow(),
+                        log=f"Retraining failed: {err}\n{traceback.format_exc()}")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
-    run_automated_retraining()
+    # Manual one-off run (e.g. `dvc repro` or debugging): queue a job and execute it in-process
+    from Service.db import init_db
+    init_db()
+    session = SessionLocal()
+    new_job = RetrainJob(trigger="manual", requested_by="cli", base_model=os.getenv("BASE_MODEL", "auto"),
+                         params_json=json.dumps({}), auto_promote=os.getenv("AUTO_PROMOTE", "true") == "true")
+    session.add(new_job)
+    session.commit()
+    job_id = new_job.id
+    session.close()
+    run_retraining(job_id)

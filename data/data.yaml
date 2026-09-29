@@ -1,13 +1,27 @@
-train: ../train/images
-val: ../valid/images
-test: ../test/images
+# Merged dataset built by prepare_dataset.py (run from the project root).
+# Split 80/10/10 by original photo, so no photo appears in more than one split.
+path: data/merged
+train: train/images
+val: valid/images
+test: test/images
 
-nc: 7
-names: ['animal_1', 'animal_2', 'animal_3', 'animal_4', 'animal_5', 'animal_6', 'object']
+nc: 14
+# 0-5  forest-animals (Roboflow, cleaned: junk class removed, 5 mislabels fixed)
+# 6-10 new wildlife from WildSense 2.0 (grayscale) + Elephants_19 (color camera traps)
+# 11-13 domestic animals: detected but never alerted on, so the model stops
+#       mistaking village animals for wildlife (see target_classes in config.yaml)
+# 3 person: same - detected but never alerted on
+names: ['fox', 'rabbit', 'moose', 'person', 'wolf', 'bear',
+        'elephant', 'leopard', 'tiger', 'wild_boar', 'monkey',
+        'dog', 'cow', 'goat']
 
-roboflow:
-  workspace: coursework-uicez
-  project: forest-animals-ykhhj
-  version: 1
-  license: CC BY 4.0
-  url: https://universe.roboflow.com/coursework-uicez/forest-animals-ykhhj/dataset/1
+sources:
+  - name: forest-animals
+    url: https://universe.roboflow.com/coursework-uicez/forest-animals-ykhhj/dataset/1
+    license: CC BY 4.0
+  - name: wildsense-2.0
+    url: https://universe.roboflow.com/wildsense/wildsense-2.0/dataset/1
+    license: CC BY 4.0
+  - name: elephants_19
+    url: https://universe.roboflow.com/ultimate-qu6nn/elephants_19/dataset/1
+    license: CC BY 4.0

@@ -1,0 +1,38 @@
+# Non-secret settings shared by all app pods. Connection strings with passwords
+# (DATABASE_URL, MLFLOW_BACKEND_STORE_URI) live in the wildlife-secrets Secret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wildlife-config
+data:
+  # Object storage: empty S3_ENDPOINT_URL = real AWS S3 (overlays set it for MinIO)
+  S3_ENDPOINT_URL: ""
+  S3_BUCKET: "wildlife-images"
+  AWS_REGION: "us-east-1"
+  REDIS_URL: "redis://wildlife-redis:6379/0"
+  REDIS_ADDRESS: "wildlife-redis:6379"   # host:port form used by the KEDA scaler
+  QUEUE_NAME: "wildlife_ingestion_queue"
+  MLFLOW_TRACKING_URI: "http://mlflow:5000"
+  MLFLOW_ARTIFACTS_DESTINATION: "s3://wildlife-images/mlflow"
+  # Inference
+  Target_Classes: "0,1,2,4,5,6,7,8,9,10"
+  CONFIDENCE_THRESHOLD: "0.5"
+  IOU_THRESHOLD: "0.5"
+  ALERT_COOLDOWN: "30"
+  MODEL_POLL_INTERVAL: "15"
+  UNCERTAINTY_MIN: "0.60"
+  UNCERTAINTY_MAX: "0.75"
+  # Retraining policy
+  AUTO_RETRAIN_ENABLED: "true"
+  RETRAIN_THRESHOLD: "50"
+  RETRAIN_CHECK_INTERVAL: "300"
+  RETRAIN_COOLDOWN_HOURS: "6"
+  PERFORMANCE_F1_THRESHOLD: "0.6"
+  MIN_EVAL_SAMPLES: "30"
+  MIN_NEW_LABELS: "10"
+  EVAL_WINDOW_HOURS: "168"
+  PROMOTION_TOLERANCE: "0.0"
+  BASE_DATASET_S3_PREFIX: "datasets/merged/"
+  TRAIN_DEVICE: "cpu"
+  # Console
+  CONSOLE_COOKIE_SECURE: "false"

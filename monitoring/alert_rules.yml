@@ -1,0 +1,80 @@
+# Prometheus alerting rules (visible under Alerts in Prometheus / Grafana).
+# Wire an Alertmanager (or Grafana contact points) to route them to email / Slack / SNS.
+groups:
+  - name: wildlife-operations
+    rules:
+      - alert: WorkersDown
+        expr: absent(up{job="worker"} == 1)
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: No inference worker is running - frames are piling up unprocessed.
+      - alert: QueueBacklogGrowing
+        expr: max(redis_queue_length) > 500 and deriv(max(redis_queue_length)[10m:1m]) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: Frame backlog above 500 and still growing - scale workers (KEDA / HPA max replicas?).
+      - alert: HighIngestErrorRate
+        expr: sum(rate(frames_ingested_total{status=~"5.."}[5m])) / clamp_min(sum(rate(frames_ingested_total[5m])), 1e-9) > 0.05
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: More than 5% of camera uploads fail with server errors.
+      - alert: HighWorkerErrorRate
+        expr: sum(rate(frames_processed_total{status!="success"}[5m])) / clamp_min(sum(rate(frames_processed_total[5m])), 1e-9) > 0.05
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: More than 5% of frames fail in the workers.
+      - alert: SlowInference
+        expr: histogram_quantile(0.95, sum by (le) (rate(model_inference_latency_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: p95 inference latency above 1s.
+      - alert: DeadLetterFrames
+        expr: increase(queue_dead_letter_frames[1h]) > 10
+        labels: {severity: warning}
+        annotations:
+          summary: Frames are being dead-lettered after repeated failures.
+
+  - name: wildlife-model-quality
+    rules:
+      - alert: OnlineF1Low
+        expr: max(model_online_metric{metric="f1"}) < 0.6 and max(model_online_metric{metric="tp"}) + max(model_online_metric{metric="fp"}) + max(model_online_metric{metric="fn"}) >= 30
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: Online F1 vs. human ground truth below 0.6 - review labels / retraining will be auto-triggered.
+      - alert: PredictionMixShift
+        expr: |
+          max by (species) (
+            abs(
+              sum by (species) (rate(detections_by_species_total[1h])) / ignoring(species) group_left sum(rate(detections_by_species_total[1h]))
+              - sum by (species) (rate(detections_by_species_total[1h] offset 1d)) / ignoring(species) group_left sum(rate(detections_by_species_total[1h] offset 1d))
+            )
+          ) > 0.3
+        for: 1h
+        labels: {severity: info}
+        annotations:
+          summary: Species share of detections moved by more than 30 points vs. yesterday (possible drift).
+      - alert: RetrainFailed
+        expr: increase(retrain_jobs_total{status="failed"}[1h]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: A retraining job failed - see Models & Retraining in the console.
+
+  - name: wildlife-data-quality
+    rules:
+      - alert: ManyBlankFrames
+        expr: sum(rate(data_quality_issues_total{check=~"blank_frame|too_dark|decode_failed"}[15m])) / clamp_min(sum(rate(frames_processed_total[15m])), 1e-9) > 0.2
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: Over 20% of frames are blank, too dark or undecodable - check the cameras.
+      - alert: InvalidPredictions
+        expr: sum(increase(invalid_predictions_total{field="nan_or_inf"}[15m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: The model produced NaN/Inf outputs - the served weights may be corrupt.

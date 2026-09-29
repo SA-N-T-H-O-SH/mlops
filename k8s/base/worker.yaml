@@ -1,0 +1,75 @@
+# Inference workers: one consumer group on the Redis stream, so replicas share the load and a
+# crashed pod's frames are re-delivered. Scaled on CPU here; the keda component (used by the
+# aws overlay) replaces this HPA with queue-depth scaling.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  labels: {app: worker}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: worker}
+  template:
+    metadata:
+      labels: {app: worker}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: wildlife-app
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001}
+      terminationGracePeriodSeconds: 60   # worker finishes its current frame on SIGTERM
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: worker}
+      containers:
+        - name: worker
+          image: wildlife-base:latest
+          command: ["python", "Service/worker.py"]
+          ports:
+            - {name: metrics, containerPort: 9100}
+          env:
+            - {name: WORKER_METRICS_PORT, value: "9100"}
+          envFrom:
+            - configMapRef: {name: wildlife-config}
+            - secretRef: {name: wildlife-secrets}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "2", memory: 3Gi}
+          # The model loads from the registry at start-up; metrics port answers once it is serving
+          startupProbe:
+            tcpSocket: {port: 9100}
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket: {port: 9100}
+            periodSeconds: 20
+          volumeMounts:
+            - {name: model-cache, mountPath: /app/models}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: model-cache
+          emptyDir: {sizeLimit: 2Gi}
+        - name: tmp
+          emptyDir: {sizeLimit: 1Gi}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: worker
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: worker}
+  minReplicas: 1
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource: {name: cpu, target: {type: Utilization, averageUtilization: 70}}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300

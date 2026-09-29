@@ -1,0 +1,92 @@
+# EKS cluster for the wildlife platform. deploy.sh fills in __REGION__ / __BUCKET__ / __CLUSTER__ /
+# __K8S_VERSION__ and runs:  eksctl create cluster -f <rendered copy>
+# Sized for a Free-plan account (small instance types only, max 10 vCPU at full scale-out):
+#   app    2x m7i-flex.large   gateway, console, mlflow, monitoring, add-ons
+#   infer  1-2x c7i-flex.large YOLO workers (KEDA adds pods, cluster autoscaler adds the 2nd node)
+#   train  1x c7i-flex.large   trainer only (tainted, so training never competes with inference)
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: __CLUSTER__
+  region: __REGION__
+  version: "__K8S_VERSION__"
+  tags:
+    project: wildlife-mlops
+
+iam:
+  withOIDC: true
+  serviceAccounts:
+    # IRSA role used by every app pod (S3 bucket read/write); matches k8s/base/serviceaccount.yaml
+    - metadata:
+        name: wildlife-app
+        namespace: wildlife-mlops
+      roleName: wildlife-app-s3
+      roleOnly: true   # the ServiceAccount itself is created by kustomize
+      attachPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: ["s3:ListBucket", "s3:GetBucketLocation"]
+            Resource: "arn:aws:s3:::__BUCKET__"
+          - Effect: Allow
+            Action: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+            Resource: "arn:aws:s3:::__BUCKET__/*"
+    - metadata:
+        name: aws-load-balancer-controller
+        namespace: kube-system
+      wellKnownPolicies:
+        awsLoadBalancerController: true
+    - metadata:
+        name: cluster-autoscaler
+        namespace: kube-system
+      wellKnownPolicies:
+        autoScaler: true
+
+addons:
+  - name: vpc-cni
+  - name: coredns
+  - name: kube-proxy
+  - name: aws-ebs-csi-driver
+    wellKnownPolicies:
+      ebsCSIController: true
+
+managedNodeGroups:
+  # Free-plan compatible sizes (the account only allows *-flex / t* types).
+  - name: app
+    instanceType: m7i-flex.large   # 2 vCPU, 8 GB
+    minSize: 2
+    maxSize: 2
+    desiredCapacity: 2
+    labels: {workload: general}
+    privateNetworking: true
+    propagateASGTags: true
+    volumeSize: 50
+    iam:
+      withAddonPolicies: {autoScaler: true}
+
+  - name: infer
+    instanceType: c7i-flex.large   # 2 vCPU, 4 GB, compute optimised
+    minSize: 1
+    maxSize: 2
+    desiredCapacity: 1
+    labels: {workload: inference}
+    privateNetworking: true
+    propagateASGTags: true
+    volumeSize: 50
+    iam:
+      withAddonPolicies: {autoScaler: true}
+
+  - name: train
+    instanceType: c7i-flex.large   # 2 vCPU, 4 GB (enough for YOLOv8n at batch <= 8)
+    minSize: 1
+    maxSize: 1
+    desiredCapacity: 1
+    labels: {workload: training}
+    taints:
+      - {key: dedicated, value: training, effect: NoSchedule}
+    privateNetworking: true
+    propagateASGTags: true
+    volumeSize: 80
+    iam:
+      withAddonPolicies: {autoScaler: true}

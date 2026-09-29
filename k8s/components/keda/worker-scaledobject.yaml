@@ -1,0 +1,30 @@
+# Acked frames are deleted from the stream, so its length == frames waiting or in flight.
+# KEDA adds one worker per `streamLength` frames of backlog (between min and max replicas).
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: worker
+spec:
+  scaleTargetRef:
+    kind: Deployment
+    name: worker
+  minReplicaCount: 1
+  maxReplicaCount: 20
+  pollingInterval: 10
+  cooldownPeriod: 300
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+  triggers:
+    - type: redis-streams
+      metadata:
+        addressFromEnv: REDIS_ADDRESS        # host:port, from wildlife-config
+        enableTLS: "false"                   # the aws overlay sets "true" for ElastiCache in-transit encryption
+        stream: wildlife_ingestion_queue
+        streamLength: "10"                   # no consumerGroup on purpose: that would switch KEDA to pending-entries mode
+    - type: cpu
+      metricType: Utilization
+      metadata:
+        value: "80"

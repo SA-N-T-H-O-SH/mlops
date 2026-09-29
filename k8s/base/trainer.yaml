@@ -1,0 +1,67 @@
+# Trainer: runs queued retraining jobs + the auto-retrain policy. Single replica (training is
+# heavy); give it a bigger / GPU node via the aws overlay's node selector instead of replicas.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trainer
+  labels: {app: trainer}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: trainer}
+  template:
+    metadata:
+      labels: {app: trainer}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9101"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: wildlife-app
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: trainer
+          image: wildlife-base:latest
+          command: ["python", "Service/trainer.py"]
+          ports:
+            - {name: metrics, containerPort: 9101}
+          env:
+            - {name: TRAINER_METRICS_PORT, value: "9101"}
+            - {name: DATASET_CACHE_DIR, value: /data/datasets}
+          envFrom:
+            - configMapRef: {name: wildlife-config}
+            - secretRef: {name: wildlife-secrets}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+          resources:
+            requests: {cpu: "2", memory: 4Gi}
+            limits: {cpu: "4", memory: 8Gi}
+          livenessProbe:
+            tcpSocket: {port: 9101}
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          volumeMounts:
+            - {name: work, mountPath: /tmp}
+            - {name: datasets, mountPath: /data/datasets}
+            - {name: model-cache, mountPath: /app/models}
+            - {name: dshm, mountPath: /dev/shm}
+      volumes:
+        - name: work
+          emptyDir: {sizeLimit: 20Gi}
+        - name: datasets
+          persistentVolumeClaim: {claimName: trainer-datasets}
+        - name: model-cache
+          emptyDir: {sizeLimit: 2Gi}
+        - name: dshm   # PyTorch dataloader workers need shared memory
+          emptyDir: {medium: Memory, sizeLimit: 2Gi}
+---
+# Cache of the base dataset synced from S3, so it is not re-downloaded for every job
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: trainer-datasets
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests: {storage: 20Gi}

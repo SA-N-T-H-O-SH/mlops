@@ -1,0 +1,9 @@
+ultralytics
+opencv-python
+torch
+torchvision
+numpy
+python-dotenv
+requests
+Pillow
+pandas

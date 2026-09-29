@@ -1,137 +1,144 @@
-# 🐾 Wildlife Detection & Active Learning MLOps Platform
+# 🐾 Wildlife Intrusion Detection – MLOps Platform
 
-An end-to-end production MLOps pipeline designed for real-time camera stream ingestion, YOLO object detection, active learning doubt-range filtering, human-in-the-loop (HITL) bounding box annotation, automated model fine-tuning, MLflow experiment tracking, and operational observability with Prometheus & Grafana.
+Cameras upload frames. A YOLO model trained on 14 classes finds wild animals and raises alerts. People review the frames the model is unsure about, and those labels do two things: they measure how well the model is really doing, and they retrain it. Everything is monitored in Grafana, and the same code runs on docker-compose, local Kubernetes and AWS EKS.
 
----
+The **model** is Santhosh's 14-class detector (`data/data.yaml`, built with `prepare_dataset.py` + `train.py`). The **platform** (gateway, workers, console, trainer, Kubernetes, monitoring) is described below.
 
-## 🏗️ System Architecture
+## Architecture
 
 ```
-                    ┌───────────────────────────────┐
-                    │ 🎛️ Traffic Controller (:8002) │
-                    │    or Camera Stream           │
-                    └───────────────┬───────────────┘
-                                    │ HTTP POST /ingest
-                                    ▼
-┌───────────────────────────────────────────────────────────────────────┐
-│                      🌐 Ingestion Gateway (:8000)                      │
-└───────────────┬───────────────────────────────────────┬───────────────┘
-                │ Raw Image                             │ Task Metadata
-                ▼                                       ▼
-    ┌───────────────────────┐               ┌───────────────────────┐
-    │ 🪣 MinIO Object Store │               │  🔴 Redis Queue       │
-    │        (:9000)        │               │        (:6379)        │
-    └───────────┬───────────┘               └───────────┬───────────┘
-                │                                       │
-                └───────────────────┬───────────────────┘
-                                    ▼
-                    ┌───────────────────────────────┐
-                    │ 🤖 Inference Worker (YOLO)    │
-                    └───────────────┬───────────────┘
-                                    │ Log Detections
-                                    ▼
-                    ┌───────────────────────────────┐
-                    │ 🐘 PostgreSQL Database (:5432) │
-                    └───────────────┬───────────────┘
-                                    │
-                                    ├──────────────────────────┐
-                                    │ (60% - 75% Confidence)   │ (> 75% Confidence)
-                                    ▼                          ▼
-                    ┌───────────────────────────────┐  ┌───────────────┐
-                    │ 🐾 HITL Web Dashboard (:8001) │  │ Automated     │
-                    │   Bounding Box Correction     │  │ Intrusion     │
-                    └───────────────┬───────────────┘  │ Alerts        │
-                                    │ Ground Truth     └───────────────┘
-                                    ▼
-                    ┌───────────────────────────────┐
-                    │ 🔄 Automated Retraining Loop  │
-                    └───────────────┬───────────────┘
-                                    │ Loss Curves & Weights
-                                    ▼
-                    ┌───────────────────────────────┐
-                    │ 🧪 MLflow Experiment Tracking │
-                    │            (:5000)            │
-                    └───────────────────────────────┘
+ cameras / simulator ──POST /ingest──► Gateway (FastAPI, stateless, HPA)
+                                          │  frame ─► S3 / MinIO   raw/…
+                                          ▼
+                              Redis Stream  wildlife_ingestion_queue
+                              (consumer group, ack, retry, dead-letter)
+                                          │
+                      ┌───────────────────┴──────────────────┐
+                      ▼                                      ▼
+              Worker replica 1  …  Worker replica N   (KEDA scales on backlog)
+              YOLO production model, hot-reloaded from the model registry
+                      │ detections, alerts (shared cooldown in Redis)
+                      ▼
+                 PostgreSQL ◄──────────── Console (hitl-service, password login)
+                      ▲                    /alerts   current alerts + acknowledge
+                      │                    /annotate label uncertain frames
+                      │                    /models   registry, promote/rollback, retrain
+                      │ jobs                         │
+                 Trainer ◄───────────────────────────┘
+                 fine-tune → evaluate vs production → register → promote (gate)
+                      │                     │
+                 MLflow (runs)        S3 model registry: models/registry/<version>/
+                                      models/production.json ─► workers reload
+
+ Prometheus scrapes every replica ─► Grafana: System & Ops · Model Performance · Data Quality
 ```
 
----
+| Component | Code | Role |
+|---|---|---|
+| Gateway | `Service/app.py` | Checks the camera token, validates the upload, stores the frame, adds it to the queue |
+| Worker | `Service/worker.py` | Runs inference, checks data quality, writes detections and alerts, exports metrics on port 9100 |
+| Console | `Service/hitl_app.py`, `Service/templates/` | Login, alerts page, labelling (HITL) review, models and retraining |
+| Trainer | `Service/trainer.py`, `Service/automated_retrain.py` | Runs retraining jobs and the auto-retrain policy |
+| Model registry | `Service/model_registry.py` | Stores model versions and the production pointer in S3/MinIO |
+| Online evaluation | `Service/evaluation.py` | Matches predictions to human labels by IoU and computes precision, recall and F1 |
+| Queue | `Service/queue_manager.py` | Reliable Redis Streams queue plus the alert cooldown shared by all workers |
+| Monitoring | `monitoring/` | Prometheus config and alert rules; Grafana dashboards generated by `build_dashboards.py` |
+| Kubernetes | `k8s/base`, `k8s/overlays/{local,aws}`, `k8s/components/keda` | Kustomize manifests |
+| AWS | `deploy/aws/`, `k8s/aws-eks-architecture.md` | EKS cluster config, ECR push script, deployment guide |
 
-## 🚀 Microservices & Port Reference Table
+## Quick start (docker-compose)
 
-| Service / App | Port | URL | Description |
-| :--- | :--- | :--- | :--- |
-| **Ingestion Gateway** | `8000` | [http://localhost:8000](http://localhost:8000) | REST API for frame ingestion (`/ingest` & `/metrics`) |
-| **HITL Web App** | `8001` | [http://localhost:8001](http://localhost:8001) | Bounding box annotation & ground truth verification |
-| **Traffic Controller (App 2)** | `8002` | [http://localhost:8002](http://localhost:8002) | Interactive Speed & Batch Control Knobs |
-| **Grafana Dashboards** | `3000` | [http://localhost:3000](http://localhost:3000) | Live operational & Data Drift dashboard (`admin` / `admin`) |
-| **Prometheus UI** | `9090` | [http://localhost:9090](http://localhost:9090) | Telemetry metrics collector & scrape targets |
-| **MLflow Tracking UI** | `5000` | [http://localhost:5000](http://localhost:5000) | Training metrics, loss curves & model registry |
-| **MinIO Console** | `9001` | [http://localhost:9001](http://localhost:9001) | S3 Object storage web console (`minioadmin` / `minioadmin`) |
-| **PostgreSQL Database** | `5432` | `localhost:5432` | Relational detection events & annotations storage |
-| **Redis Queue** | `6379` | `localhost:6379` | Task queue for async worker processing |
-| **Redis Exporter** | `9121` | `localhost:9121` | Queue metrics exporter for Prometheus |
+1. **Get the base model.** Model weights are not in git. Santhosh's trained file goes in `LatestModel/wildlife_detector.pt` (14 classes, ultralytics 8.4.90, mAP50 0.84). To train it yourself instead, see *Training from scratch* below.
+2. **Start the stack:**
+   ```bash
+   docker compose up -d --build
+   docker compose up -d --scale worker=3              # optional: more inference workers
+   docker compose --profile simulator up -d           # optional: camera simulator on :8003
+   ```
+   The `model-seed` job registers the model as the first production version. Workers and the trainer only start after that step succeeds.
+3. **Send a frame:**
+   ```bash
+   curl -X POST http://localhost:8000/ingest \
+        -H "X-Camera-Token: cam_secret_token_default" -H "X-Camera-Id: cam-01" \
+        -F "file=@some_frame.jpg"
+   ```
 
----
+| URL | What |
+|---|---|
+| http://localhost:8001 | **Console**: alerts, review, models and retraining (`admin` / `admin` locally) |
+| http://localhost:3000 | Grafana (`admin` / `admin`): dashboards under the *Wildlife MLOps* folder |
+| http://localhost:9090 | Prometheus (targets, alert rules) |
+| http://localhost:5000 | MLflow experiment tracking |
+| http://localhost:9001 | MinIO console (`minioadmin` / `minioadmin`) |
+| http://localhost:8003 | Camera simulator (with the `simulator` profile) |
+| `python simulator/traffic_controller.py` → http://localhost:8002 | Load generator (speed and batch knobs) |
 
-## Key Features
+## Alerts
 
-### 🎯 Active Learning "Range of Doubt" (`0.60` - `0.75`)
-Detections with confidence scores between **60% and 75%** are automatically flagged as uncertain and enqueued in the HITL Web Dashboard (`http://localhost:8002`). Annotators draw ground-truth bounding boxes, which feed directly into automated retraining loops.
+- A frame that contains any of the 10 wild classes (fox, rabbit, moose, wolf, bear, elephant, leopard, tiger, wild_boar, monkey) creates **one alert**. The alert stores an annotated snapshot, the species, the camera and the model version.
+- `person`, `dog`, `cow` and `goat` are detected and stored, but they never raise an alert. This teaches the model not to confuse village animals with wildlife.
+- There is at most one alert per camera and species every `ALERT_COOLDOWN` seconds. The cooldown is kept in Redis, so it still holds with many workers.
+- The **Alerts** page in the console refreshes every 5 seconds. It shows active and acknowledged alerts, filters by species, and lets you acknowledge alerts one at a time or all at once.
 
-### 🎛️ Interactive Traffic Controller Knobs (`http://localhost:8002`)
-Adjust stream parameters on the fly:
-- **Speed Knob**: Real-time slider from `0.05s` (20 FPS) to `5.0s` (0.2 FPS).
-- **Batch Size Knob**: Send burst batches from `1` to `50` frames.
-- **Source Selection**: Switch between **Dataset Images**, **Synthetic Forest Feed**, or **Webcam**.
+## Human review and live model quality
 
-### 📊 Observability & Data Drift (Grafana + Prometheus)
-- **Operational Metrics**: Ingestion RPS, API latency ($p_{95}/p_{99}$), Redis queue depth.
-- **ML Data Drift**: Species detection distribution over time, uncertainty doubt-range trigger rate, and human annotation velocity.
+- Detections with confidence between `UNCERTAINTY_MIN` and `UNCERTAINTY_MAX` (0.60–0.75) go into the **Review** queue, one entry per frame.
+- When a reviewer saves ground truth, the model's boxes for that frame are matched to it (IoU ≥ 0.5, same species). The resulting TP, FP and FN counts give live **precision, recall, F1 and accuracy** (TP / (TP+FP+FN)) per model version and species. These appear in the console and in Grafana.
+- Saving a frame with no boxes means "no animal here", so every model box on it counts as a false positive.
+- Reviewers mostly see hard cases, so read these numbers as a lower bound.
 
-### 📜 Console-Only Fallback Logging
-All system configurations log environment variable values (`[CONFIG]`) or default fallback values (`[FALLBACK]`) directly to standard output without external log files.
+## Retraining
 
----
+The **Models & Retraining** page (or `POST /api/retrain`) queues a job, and the trainer service runs it:
 
-## ⚡ Quick Start Guide
+1. **Base model**: `auto` uses the current production model; you can also pick any earlier registry version. The **14 classes are fixed** (`data/data.yaml`): retraining only improves them and never adds new ones. Review labels outside the 14 are rejected, and the registry refuses any model with a different class list.
+2. **Data**: all human labels (oversampled) plus a replay sample of the base dataset (`data/merged` locally, `s3://<bucket>/datasets/merged/` on AWS), so the model learns new cases without forgetting old ones. The train/val split is deterministic per frame.
+3. **Baseline**: the production model is scored on the same validation set.
+4. **Fine-tune**: progress and logs update live in the console. You can cancel a job.
+5. **Gate**: the candidate must have the same 14 classes, and both mAP50 and mAP50-95 must be ≥ production − `PROMOTION_TOLERANCE`. Every candidate is registered, and it is promoted automatically only if it passes the gate and `auto_promote` is on.
+6. **Rollout**: promotion updates `models/production.json`, and every worker hot-reloads within `MODEL_POLL_INTERVAL` (15 s). Rolling back means promoting an older version.
 
-### 1. Start the Docker Stack
+The trainer also starts retraining **on its own** (`AUTO_RETRAIN_ENABLED`) in two cases: when there are `RETRAIN_THRESHOLD` new labels, or when online F1 drops below `PERFORMANCE_F1_THRESHOLD` and there are enough new labels to learn from. A cooldown (`RETRAIN_COOLDOWN_HOURS`) prevents repeated runs. All runs are logged to MLflow.
+
+## Monitoring
+
+Run `python monitoring/grafana/build_dashboards.py` to regenerate the dashboards after editing the panels.
+
+- **System & Operations**: ingest and processing throughput, error rates, latency percentiles (ingest, inference, end-to-end), queue backlog, dead letters, replicas, worker utilisation, model version per worker (rollout progress), CPU, memory, GPU, Redis and Postgres.
+- **Model Performance & Drift**: online precision, recall, F1 and accuracy (overall and per species), offline mAP of production, candidate vs. baseline, retraining jobs and auto-triggers, species mix, confidence distribution and mean vs. yesterday, uncertain share, alerts per species, review backlog.
+- **Data Quality**: undecodable, blank, dark and overexposed frames; missing camera IDs; rejected uploads; resolution changes; unknown classes; NaN/Inf and out-of-range predictions; brightness and contrast distributions; frame sizes.
+- **Alert rules** (`monitoring/alert_rules.yml`): workers down, growing backlog, error rates, slow inference, dead letters, low online F1, species-mix shift, failed retrains, blank frames, NaN predictions.
+
+## Kubernetes and AWS
+
 ```bash
-docker-compose up --build
-```
-> *Note: The simulator is tagged under `profiles: ["simulator"]`, so standard `docker-compose up` runs the core production pipeline cleanly.*
-
-### 2. Launch the Interactive Traffic Controller (App 2)
-In a separate terminal:
-```bash
-python simulator/traffic_controller.py
-```
-Open **`http://localhost:8002`** to control frame sending speeds and trigger burst batches!
-
-### 3. Send Images via API (cURL Example)
-```bash
-curl -X POST "http://localhost:8000/ingest" \
-     -H "X-Camera-Token: cam_secret_token_default" \
-     -F "file=@data/test/images/-123_jpg.rf.0a8c89dd9cbf905f70749c641b251cd8.jpg"
+# Local cluster (Docker Desktop)
+docker compose build
+cp k8s/overlays/local/secrets.env.example k8s/overlays/local/secrets.env
+kubectl apply -k k8s/overlays/local
+S3_ENDPOINT_URL=http://localhost:9000 MINIO_ACCESS_KEY=minioadmin MINIO_SECRET_KEY=minioadmin \
+  python Service/upload_model_to_minio.py LatestModel/wildlife_detector.pt
 ```
 
-### 4. Review & Annotate in HITL Dashboard
-Open **`http://localhost:8001`** to verify bounding boxes and save ground-truth annotations for automated retraining.
+For AWS (EKS, RDS, ElastiCache, S3 with IRSA, ALB with TLS, KEDA), follow [k8s/aws-eks-architecture.md](k8s/aws-eks-architecture.md). For more detail on the local cluster, see [k8s/local-deployment-guide.md](k8s/local-deployment-guide.md).
 
----
+## Configuration
 
-## 🛠️ Simulation Suite Tools (`simulator/`)
+Settings come from environment variables: the docker-compose `x-app-env` block, or `k8s/base/configmap.yaml` plus the `wildlife-secrets` Secret. Each value is printed at startup as `[CONFIG]` or `[FALLBACK]`, with secrets masked. The most important ones:
 
-- `simulator/traffic_controller.py`: Interactive Web Dashboard with speed & data knobs (Port `8002`).
-- `simulator/camera_app.py`: Standalone camera feed generation engine (Dataset, Synthetic, Video/Webcam).
-- `simulator/camera_simulator.py`: Headless streaming simulator script.
-- `simulator/test_ingest_real.py`: Single API endpoint verification script.
+| Variable | Default | Meaning |
+|---|---|---|
+| `Target_Classes` | `0,1,2,4,5,6,7,8,9,10` | Class IDs that raise alerts |
+| `CONFIDENCE_THRESHOLD` | 0.5 | Minimum confidence for a detection |
+| `ALERT_COOLDOWN` | 30 | Seconds between alerts for the same camera and species |
+| `UNCERTAINTY_MIN` / `UNCERTAINTY_MAX` | 0.60 / 0.75 | Confidence range sent to human review |
+| `MODEL_POLL_INTERVAL` | 15 | Seconds between worker checks for a newly promoted model |
+| `RETRAIN_THRESHOLD` | 50 | New labels needed to trigger an auto-retrain |
+| `PERFORMANCE_F1_THRESHOLD` | 0.6 | Online F1 below which an auto-retrain is triggered |
+| `PROMOTION_TOLERANCE` | 0.0 | How much lower than production the candidate's mAP50 may be |
+| `CONSOLE_USERNAME` / `CONSOLE_PASSWORD` / `CONSOLE_SESSION_SECRET` | – | Console login (change before exposing it) |
+| `S3_ENDPOINT_URL` | empty = AWS S3 | Set to `http://minio:9000` locally |
 
----
+## Training from scratch (offline)
 
-## 🧪 Experiment Tracking with MLflow (`http://localhost:5000`)
-
-Automated retraining runs log directly to MLflow:
-- **Hyperparameters**: `epochs`, `batch_size`, `lr0`, `optimizer`, `base_model`.
-- **Metrics**: `mAP_50`, `mAP_50_95`, `precision`, `recall`, `box_loss`, `cls_loss`.
-- **Artifacts**: Fine-tuned PyTorch weights saved to MinIO (`s3://wildlife-images/mlflow`).
+`prepare_dataset.py` merges the Roboflow exports into `data/merged/`, and `train.py` trains the base model into `models/wildlife_detector.pt`. After the dataset is built, `dvc repro` re-runs the training step when its inputs change. Register the result with `python Service/upload_model_to_minio.py models/wildlife_detector.pt` (add `--no-promote` to compare it in the console first). On AWS, also upload the dataset with `--dataset data/merged` so the trainer can use it for replay.

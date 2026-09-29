@@ -1,25 +1,38 @@
-# Ignore git and environments
-.git
-.gitignore
+# Secrets - pass via environment / Kubernetes secrets instead
 .env
-.venv
+k8s/secrets.yaml
+
+# Local virtual environments (several GB)
+.venv/
 venv/
 ENV/
 
-# Ignore ML model weights & datasets (handled via MinIO / runtime downloads)
+# Model weights: served from the model registry in object storage, never baked into the image
 *.pt
 *.pth
 *.onnx
 *.engine
-data/
-temp_dataset/
 models/
+
+# Datasets and training output (data/data.yaml IS kept: it defines the 14 classes)
+data/train/
+data/valid/
+data/test/
+data/merged/
+data/labels_backup_original/
+data/**/*.cache
 runs/
 outputs/
 temp/
+temp_dataset/
+*.db
 
-# Ignore IDE and cache files
+# Tooling
+.git/
+.dvc/cache/
+.dvc/tmp/
 __pycache__/
-*.pyc
+*.py[cod]
 .vscode/
 .idea/
+kubectl

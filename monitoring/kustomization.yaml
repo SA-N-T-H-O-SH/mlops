@@ -1,0 +1,21 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Turns the monitoring config used by docker-compose into Kubernetes ConfigMaps
+# (included by k8s/base). Hash suffixes roll Prometheus/Grafana when a file changes.
+configMapGenerator:
+  - name: prometheus-config
+    files:
+      - prometheus.yml=prometheus-k8s.yml
+      - alert_rules.yml
+  - name: grafana-datasources
+    files:
+      - datasource.yml=grafana/provisioning/datasources/datasource.yml
+  - name: grafana-dashboard-provider
+    files:
+      - dashboards.yml=grafana/provisioning/dashboards/dashboards.yml
+  - name: grafana-dashboards
+    files:
+      - grafana/dashboards/system_operations.json
+      - grafana/dashboards/model_performance.json
+      - grafana/dashboards/data_quality.json

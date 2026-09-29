@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Models and Retraining</title>
+    <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+    <style>
+        :root { --bg: #F5F5F0; --card: #FFFFFF; --ink: #111111; --muted: #555555; --yellow: #FFE600;
+                --red: #FF3344; --green: #00E676; --cyan: #00E5FF; --shadow: 4px 4px 0 #000000; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: 'Space Mono', monospace; background: var(--bg); color: var(--ink); min-height: 100vh; }
+        main { padding: 1rem; max-width: 1400px; margin: 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+        @media (max-width: 1000px) { main { grid-template-columns: 1fr; padding: 0.75rem 16px; } }
+        .card { background: var(--card); border: 2.5px solid #000; box-shadow: var(--shadow); padding: 0.9rem;
+                display: flex; flex-direction: column; gap: 0.7rem; min-width: 0; }
+        .card.wide { grid-column: 1 / -1; }
+        h2 { font-family: 'Space Grotesk', sans-serif; font-size: 1.1rem; text-transform: uppercase; }
+        .hint { font-size: 0.75rem; color: var(--muted); }
+        .kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.5rem; }
+        .kv div { border: 2px solid #000; padding: 0.45rem; }
+        .kv .k { font-size: 0.68rem; font-weight: 700; text-transform: uppercase; color: var(--muted); }
+        .kv .v { font-family: 'Space Grotesk', sans-serif; font-size: 1.2rem; font-weight: 700; word-break: break-all; }
+        .table-wrap { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+        th, td { border: 2px solid #000; padding: 0.35rem 0.45rem; text-align: left; white-space: nowrap; }
+        th { background: var(--yellow); text-transform: uppercase; font-size: 0.7rem; }
+        tr.prod td { background: #E8FFE9; }
+        button, select, input { font: inherit; font-size: 0.8rem; }
+        button { font-weight: 700; padding: 0.35rem 0.6rem; border: 2.5px solid #000; background: var(--yellow);
+                 cursor: pointer; text-transform: uppercase; }
+        button.secondary { background: var(--card); }
+        button.danger { background: var(--red); color: #FFF; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+        form { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0.6rem; }
+        form label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.7rem; font-weight: 700; text-transform: uppercase; }
+        form select, form input { padding: 0.4rem; border: 2px solid #000; background: #FFF; }
+        form .full { grid-column: 1 / -1; }
+        form .check { flex-direction: row; align-items: center; gap: 0.5rem; }
+        .badge { font-size: 0.68rem; font-weight: 700; padding: 0.05rem 0.35rem; border: 2px solid #000; }
+        .s-succeeded { background: var(--green); } .s-running, .s-queued { background: var(--cyan); }
+        .s-failed, .s-cancelled { background: var(--red); color: #FFF; } .s-rejected { background: #FFB74D; }
+        .progress { height: 18px; border: 2.5px solid #000; background: #FFF; }
+        .progress > div { height: 100%; background: var(--green); width: 0; transition: width 0.4s; }
+        .log { background: #111; color: #E0E0E0; font-size: 0.72rem; padding: 0.6rem; height: 220px; overflow-y: auto;
+               white-space: pre-wrap; border: 2.5px solid #000; }
+        .msg { padding: 0.5rem; border: 2.5px solid #000; font-weight: 700; font-size: 0.8rem; display: none; }
+    </style>
+</head>
+<body>
+{{NAV}}
+<main>
+    <section class="card">
+        <h2>Production model</h2>
+        <div class="kv" id="prodInfo"></div>
+        <div class="hint" id="prodMeta"></div>
+    </section>
+
+    <section class="card">
+        <h2>Live quality (vs. human labels)</h2>
+        <div class="kv" id="onlineInfo"></div>
+        <div class="hint" id="onlineHint"></div>
+    </section>
+
+    <section class="card wide">
+        <h2>Model registry</h2>
+        <div class="hint">Promote any version to make every worker switch to it (also used to roll back). Workers hot-reload within ~15s.</div>
+        <div class="msg" id="registryMsg"></div>
+        <div class="table-wrap"><table>
+            <thead><tr><th>Version</th><th>Created (UTC)</th><th>Source</th><th>Parent</th><th>mAP50</th><th>mAP50-95</th>
+                <th>Precision</th><th>Recall</th><th>F1</th><th>Gate</th><th></th></tr></thead>
+            <tbody id="registryBody"></tbody>
+        </table></div>
+    </section>
+
+    <section class="card">
+        <h2>Start retraining</h2>
+        <div class="hint">"Auto" fine-tunes the current production model on the base dataset plus all human labels.
+            The 14 classes are fixed: retraining improves them, it never adds new ones.
+            The candidate is promoted only if it scores at least as well as production on the same validation set.</div>
+        <div class="msg" id="retrainMsg"></div>
+        <form id="retrainForm">
+            <label class="full">Base model
+                <select name="base_model" id="baseModel"></select></label>
+            <label>Epochs <input name="epochs" type="number" min="1" max="300"></label>
+            <label>Batch size <select name="batch_size"><option>4</option><option>8</option><option>16</option><option>32</option></select></label>
+            <label>Learning rate <select name="lr0"><option>0.01</option><option>0.001</option><option>0.0005</option><option>0.0001</option></select></label>
+            <label>Optimizer <select name="optimizer"><option>AdamW</option><option>SGD</option><option>Adam</option><option>auto</option></select></label>
+            <label>Image size <select name="imgsz"><option>416</option><option>512</option><option>640</option><option>800</option></select></label>
+            <label>Freeze layers <input name="freeze" type="number" min="0" max="22" title="0 = train everything; 10 = freeze backbone (fast fine-tune on few labels)"></label>
+            <label>Early-stop patience <input name="patience" type="number" min="1" max="100"></label>
+            <label>Replay images <input name="replay_max_images" type="number" min="0" title="Max base-dataset images mixed in to avoid forgetting"></label>
+            <label class="full check"><input name="auto_promote" type="checkbox" checked> Promote automatically if the gate passes</label>
+            <button type="submit" class="full" id="startBtn">🚀 Start retraining</button>
+        </form>
+    </section>
+
+    <section class="card">
+        <h2>Current / last job</h2>
+        <div id="jobHeader" class="hint">No jobs yet.</div>
+        <div class="progress"><div id="jobProgress"></div></div>
+        <div class="log" id="jobLog"></div>
+        <div><button class="danger" id="cancelBtn" style="display:none">Cancel job</button></div>
+    </section>
+
+    <section class="card wide">
+        <h2>Job history</h2>
+        <div class="table-wrap"><table>
+            <thead><tr><th>#</th><th>Created</th><th>Trigger</th><th>By</th><th>Base</th><th>Status</th><th>Candidate</th>
+                <th>mAP50 (cand / prod)</th><th>Promoted</th><th>Message</th></tr></thead>
+            <tbody id="jobsBody"></tbody>
+        </table></div>
+    </section>
+</main>
+
+<script>
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+    const fmt = (v) => typeof v === 'number' ? v.toFixed(3) : '-';
+    const pct = (v) => typeof v === 'number' ? (v * 100).toFixed(1) + '%' : '-';
+    let currentJobId = null;
+
+    async function api(path, options) {
+        const res = await fetch(path, options);
+        if (res.status === 401) { location.href = '/login?next=/models'; throw new Error('unauthenticated'); }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || res.statusText);
+        return data;
+    }
+
+    function showMsg(id, text, ok) {
+        const el = document.getElementById(id);
+        el.innerText = text;
+        el.style.background = ok ? 'var(--green)' : 'var(--red)';
+        el.style.color = ok ? '#000' : '#FFF';
+        el.style.display = 'block';
+        setTimeout(() => el.style.display = 'none', 6000);
+    }
+
+    function kv(pairs) {
+        return pairs.map(([k, v]) => `<div><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join('');
+    }
+
+    async function loadModels() {
+        const data = await api('/api/models');
+        const prod = data.production;
+        const prodMeta = data.versions.find(v => v.is_production) || {};
+        const m = prodMeta.metrics || {};
+        document.getElementById('prodInfo').innerHTML = kv([
+            ['Version', prod ? prod.version : 'none'], ['mAP50', fmt(m.mAP50)], ['Precision', fmt(m.precision)],
+            ['Recall', fmt(m.recall)], ['F1', fmt(m.f1)]]);
+        document.getElementById('prodMeta').innerText = prod
+            ? `Promoted ${prod.promoted_at} UTC by ${prod.promoted_by}. ${prod.reason || ''} Previous: ${prod.previous_version || '-'}`
+            : 'No production model yet. Seed the registry with Service/upload_model_to_minio.py.';
+
+        document.getElementById('registryBody').innerHTML = data.versions.map(v => {
+            const mm = v.metrics || {};
+            const gate = mm.gate_passed === undefined ? '-' : (mm.gate_passed ? '✅' : `❌ ${esc((mm.gate_reasons || []).join('; '))}`);
+            return `<tr class="${v.is_production ? 'prod' : ''}">
+                <td>${esc(v.version)} ${v.is_production ? '<span class="badge s-succeeded">PRODUCTION</span>' : ''}</td>
+                <td>${esc((v.created_at || '').slice(0, 19))}</td><td>${esc(v.source)}</td><td>${esc(v.parent_version || '-')}</td>
+                <td>${fmt(mm.mAP50)}</td><td>${fmt(mm.mAP50_95)}</td><td>${fmt(mm.precision)}</td><td>${fmt(mm.recall)}</td>
+                <td>${fmt(mm.f1)}</td><td>${gate}</td>
+                <td>${v.is_production ? '' : `<button class="secondary" onclick="promote('${esc(v.version)}')">Promote</button>`}</td>
+            </tr>`;
+        }).join('') || '<tr><td colspan="11">Registry is empty.</td></tr>';
+
+        const select = document.getElementById('baseModel');
+        const selected = select.value || 'auto';
+        select.innerHTML = [`<option value="auto">Auto: current production (${esc(prod ? prod.version : 'none')}) - recommended</option>`]
+            .concat(data.versions.map(v => `<option value="${esc(v.version)}">Registry: ${esc(v.version)}${v.is_production ? ' (production)' : ''}</option>`))
+            .join('');
+        select.value = selected;
+
+        const form = document.getElementById('retrainForm');
+        if (!form.dataset.filled) {
+            for (const [k, v] of Object.entries(data.defaults)) {
+                if (form.elements[k]) form.elements[k].value = v;
+            }
+            form.dataset.filled = '1';
+        }
+    }
+
+    async function loadPerformance() {
+        const p = await api('/api/performance');
+        const s = p.production;
+        document.getElementById('onlineInfo').innerHTML = kv([
+            ['Precision', pct(s.precision)], ['Recall', pct(s.recall)], ['F1', pct(s.f1)], ['Accuracy*', pct(s.accuracy)],
+            ['Boxes judged', s.tp + s.fp + s.fn], ['New labels', `${p.new_labels} / ${p.retrain_threshold}`]]);
+        const species = Object.entries(p.by_species).map(([sp, v]) => `${sp}: F1 ${pct(v.f1)}`).join(' · ');
+        document.getElementById('onlineHint').innerText =
+            `Model ${p.production_version || '-'}, last ${p.window_hours}h. *Accuracy = TP/(TP+FP+FN). ${species}`;
+    }
+
+    async function promote(version) {
+        const reason = prompt(`Promote ${version} to production? Optional reason:`, 'manual promotion');
+        if (reason === null) return;
+        try {
+            const r = await api(`/api/models/${encodeURIComponent(version)}/promote`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason }) });
+            showMsg('registryMsg', r.message, true);
+            loadModels();
+        } catch (e) { showMsg('registryMsg', e.message, false); }
+    }
+
+    document.getElementById('retrainForm').onsubmit = async (e) => {
+        e.preventDefault();
+        const f = e.target.elements;
+        const body = {
+            base_model: f.base_model.value, epochs: +f.epochs.value, batch_size: +f.batch_size.value, lr0: +f.lr0.value,
+            optimizer: f.optimizer.value, imgsz: +f.imgsz.value, freeze: +f.freeze.value, patience: +f.patience.value,
+            replay_max_images: +f.replay_max_images.value, auto_promote: f.auto_promote.checked,
+        };
+        try {
+            const job = await api('/api/retrain', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+            showMsg('retrainMsg', `Job #${job.id} queued. The trainer service picks it up within a few seconds.`, true);
+            loadJobs();
+        } catch (err) { showMsg('retrainMsg', err.message, false); }
+    };
+
+    document.getElementById('cancelBtn').onclick = async () => {
+        if (currentJobId && confirm(`Cancel job #${currentJobId}?`)) {
+            await api(`/api/retrain/jobs/${currentJobId}/cancel`, { method: 'POST' });
+            loadJobs();
+        }
+    };
+
+    async function loadJobs() {
+        const jobs = await api('/api/retrain/jobs');
+        document.getElementById('jobsBody').innerHTML = jobs.map(j => `<tr>
+            <td>${j.id}</td><td>${esc((j.created_at || '').slice(0, 19))}</td><td>${esc(j.trigger)}</td><td>${esc(j.requested_by)}</td>
+            <td>${esc(j.resolved_base_version || j.base_model)}</td><td><span class="badge s-${esc(j.status)}">${esc(j.status)}</span></td>
+            <td>${esc(j.candidate_version || '-')}</td><td>${fmt(j.metrics.mAP50)} / ${fmt(j.baseline_metrics.mAP50)}</td>
+            <td>${j.promoted ? '✅' : '-'}</td><td>${esc(j.status_msg)}</td></tr>`).join('')
+            || '<tr><td colspan="10">No retraining jobs yet.</td></tr>';
+
+        const job = jobs[0];
+        document.getElementById('startBtn').disabled = jobs.some(j => j.is_running);
+        if (!job) return;
+        currentJobId = job.id;
+        document.getElementById('jobHeader').innerHTML =
+            `Job #${job.id} <span class="badge s-${esc(job.status)}">${esc(job.status)}</span> · ${esc(job.status_msg)}` +
+            ` · epoch ${job.current_epoch}/${job.total_epochs}`;
+        document.getElementById('jobProgress').style.width = `${job.progress_pct}%`;
+        const log = document.getElementById('jobLog');
+        const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 10;
+        log.innerText = job.logs.join('\n');
+        if (atBottom) log.scrollTop = log.scrollHeight;
+        document.getElementById('cancelBtn').style.display = job.is_running ? 'inline-block' : 'none';
+        if (!job.is_running && job.promoted && loadJobs.lastPromoted !== job.id) {
+            loadJobs.lastPromoted = job.id;
+            loadModels();
+        }
+    }
+
+    loadModels();
+    loadPerformance();
+    loadJobs();
+    setInterval(loadJobs, 2000);
+    setInterval(() => { loadModels(); loadPerformance(); }, 15000);
+</script>
+</body>
+</html>

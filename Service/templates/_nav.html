@@ -1,0 +1,25 @@
+<style>
+    .wl-nav { display: flex; align-items: center; gap: 0.25rem; padding: 0.55rem 1rem; background: #111111;
+              border-bottom: 3px solid #000000; font-family: 'Space Mono', monospace; flex-wrap: wrap; }
+    .wl-nav .wl-brand { color: #FFE600; font-weight: 700; margin-right: 1rem; letter-spacing: 0.02em; }
+    .wl-nav a { color: #FFFFFF; text-decoration: none; font-weight: 700; font-size: 0.82rem; padding: 0.3rem 0.65rem;
+                border: 2px solid transparent; text-transform: uppercase; }
+    .wl-nav a:hover { border-color: #FFE600; }
+    .wl-nav a.active { background: #FFE600; color: #000000; border-color: #000000; }
+    .wl-nav .wl-spacer { flex: 1; }
+    .wl-nav .wl-user { color: #AAAAAA; font-size: 0.78rem; margin-right: 0.5rem; }
+</style>
+<nav class="wl-nav">
+    <span class="wl-brand">🐾 WILDLIFE CONSOLE</span>
+    <a href="/alerts">Alerts</a>
+    <a href="/annotate">Review</a>
+    <a href="/models">Models &amp; Retraining</a>
+    <span class="wl-spacer"></span>
+    <span class="wl-user">{{USER}}</span>
+    <a href="/logout">Log out</a>
+</nav>
+<script>
+    document.querySelectorAll('.wl-nav a').forEach(a => {
+        if (a.getAttribute('href') === location.pathname) a.classList.add('active');
+    });
+</script>

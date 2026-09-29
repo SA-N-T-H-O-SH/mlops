@@ -1,0 +1,56 @@
+# MLflow tracking server: runs in PostgreSQL (its own "mlflow" database, RDS on AWS), artifacts are
+# proxied by the server into S3/MinIO, so training pods only need the tracking URL.
+# Cluster-internal only (no auth in MLflow): open it with  kubectl -n wildlife-mlops port-forward svc/mlflow 5000
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mlflow
+  labels: {app: mlflow}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: mlflow}
+  template:
+    metadata:
+      labels: {app: mlflow}
+    spec:
+      serviceAccountName: wildlife-app
+      securityContext: {runAsNonRoot: true, runAsUser: 10001}
+      containers:
+        - name: mlflow
+          image: wildlife-base:latest
+          command: ["sh", "-c"]
+          args:
+            - >-
+              python -m Service.ensure_database mlflow &&
+              exec mlflow server --host 0.0.0.0 --port 5000
+              --backend-store-uri "$MLFLOW_BACKEND_STORE_URI"
+              --artifacts-destination "$MLFLOW_ARTIFACTS_DESTINATION" --serve-artifacts
+          ports:
+            - {name: http, containerPort: 5000}
+          envFrom:
+            - configMapRef: {name: wildlife-config}
+            - secretRef: {name: wildlife-secrets}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: "1", memory: 2Gi}
+          readinessProbe:
+            httpGet: {path: /health, port: 5000}
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /health, port: 5000}
+            initialDelaySeconds: 60
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mlflow
+  labels: {app: mlflow}
+spec:
+  type: ClusterIP
+  selector: {app: mlflow}
+  ports:
+    - {name: http, port: 5000, targetPort: 5000}

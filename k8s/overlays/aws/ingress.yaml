@@ -1,0 +1,39 @@
+# One internet-facing ALB (AWS Load Balancer Controller):
+#   /ingest    -> gateway      (cameras, authenticated by X-Camera-Token)
+#   /grafana   -> grafana      (Grafana login)
+#   /          -> console      (password login: alerts, review, models)
+# MLflow and Prometheus are NOT exposed (no auth): use kubectl port-forward.
+#
+# HTTP only by default (no domain needed). For HTTPS with your own domain: request an ACM
+# certificate, then set CERTIFICATE_ARN in deploy/aws/config.env - deploy.sh adds the
+# certificate-arn / ssl-redirect annotations and turns on secure console cookies.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: wildlife
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}]'
+    alb.ingress.kubernetes.io/load-balancer-attributes: idle_timeout.timeout_seconds=60
+    alb.ingress.kubernetes.io/tags: project=wildlife-mlops
+    # Optional hardening: restrict who can reach the ALB / attach a WAF web ACL
+    # alb.ingress.kubernetes.io/inbound-cidrs: 203.0.113.0/24
+    # alb.ingress.kubernetes.io/wafv2-acl-arn: arn:aws:wafv2:<REGION>:<ACCOUNT_ID>:regional/webacl/<NAME>/<ID>
+spec:
+  ingressClassName: alb
+  rules:
+    - http:
+        paths:
+          - path: /ingest
+            pathType: Prefix
+            backend:
+              service: {name: gateway, port: {number: 8000}}
+          - path: /grafana
+            pathType: Prefix
+            backend:
+              service: {name: grafana, port: {number: 3000}}
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: hitl-service, port: {number: 8001}}

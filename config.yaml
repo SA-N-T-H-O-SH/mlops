@@ -1,7 +1,7 @@
 # Model Configuration
 model:
-  name: yolov8n.pt  # or yolov8s.pt, yolov8m.pt
-  confidence_threshold: 0.3
+  name: yolov8n.pt  # pretrained weights train.py starts from; services serve the registry's production model
+  confidence_threshold: 0.5  # ignore weak guesses (e.g. 35% "wolf") to avoid false alerts
   iou_threshold: 0.5
 
 # Camera / Input
@@ -11,25 +11,22 @@ input:
   height: 480
   fps: 15
 
-# Boundary (ROI) - define a virtual fence
-boundary:
-  x1: 200
-  y1: 200
-  x2: 440
-  y2: 280
-
 # Alert Settings
 alert:
-  cooldown_seconds: 5  # reduced for testing (raise to 30 for production)
+  cooldown_seconds: 30  # fallback; ALERT_COOLDOWN env var wins (per camera + species, shared by all workers)
   enabled: true
 
-# Target classes for the CUSTOM fine-tuned model (class IDs 0-6)
-# These match the forest-animals Roboflow dataset (nc: 7)
+# Wildlife classes to detect and alert on (class IDs from data/data.yaml).
+# Person (3) and domestic animals (11 dog, 12 cow, 13 goat) are intentionally
+# excluded: they are never shown or alerted on.
 target_classes:
-  - 0  # class 1 (forest animal)
-  - 1  # class 2 (forest animal)
-  - 2  # class 3 (forest animal)
-  - 3  # class 4 (forest animal)
-  - 4  # class 5 (forest animal)
-  - 5  # class 5-variant (forest animal)
-  - 6  # object
+  - 0   # fox
+  - 1   # rabbit
+  - 2   # moose
+  - 4   # wolf
+  - 5   # bear
+  - 6   # elephant
+  - 7   # leopard
+  - 8   # tiger
+  - 9   # wild_boar
+  - 10  # monkey

@@ -4,6 +4,8 @@ import time
 import json
 import base64
 import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import requests
 import cv2
 from pathlib import Path
@@ -33,6 +35,8 @@ from pydantic import BaseModel
 from simulator.camera_app import CameraFeedEngine
 from Service.config_utils import get_env_with_fallback
 
+CAMERA_ID = get_env_with_fallback("CAMERA_ID", "traffic-sim")
+
 app = FastAPI(
     title="Wildlife Ingestion Traffic Controller",
     description="Interactive Web Control Panel with Speed & Data Knobs for Wildlife MLOps Pipeline",
@@ -55,6 +59,8 @@ class TrafficState:
         self.source = get_env_with_fallback("VIDEO_SOURCE", "dataset")
         self.interval = get_env_with_fallback("FRAME_INTERVAL", 1.0, float)  # seconds
         self.batch_size = 5
+        self.concurrency = get_env_with_fallback("CONCURRENCY", 1, int)  # parallel senders
+        self.sent_times = deque(maxlen=5000)  # completion times, for the measured FPS
         self.is_streaming = False
         self.cancel_requested = False
         
@@ -90,12 +96,15 @@ class TrafficState:
             except Exception:
                 pass
 
-    def update_config(self, interval=None, batch_size=None, source=None, target_url=None, camera_token=None):
+    def update_config(self, interval=None, batch_size=None, source=None, target_url=None, camera_token=None,
+                      concurrency=None):
         with self.lock:
             if interval is not None:
-                self.interval = max(0.01, float(interval))
+                self.interval = max(0.0, float(interval))
             if batch_size is not None:
-                self.batch_size = max(1, int(batch_size))
+                self.batch_size = max(1, min(500, int(batch_size)))
+            if concurrency is not None:
+                self.concurrency = max(1, min(32, int(concurrency)))
             if target_url is not None:
                 self.target_url = str(target_url).strip()
             if camera_token is not None:
@@ -103,7 +112,14 @@ class TrafficState:
             if source is not None and source != self.source:
                 self.source = source
                 self.feed.reload_source(source)
-        self.log(f"⚙️ Config updated: speed={self.interval}s, batch={self.batch_size}, source={self.source}")
+        self.log(f"⚙️ Config updated: delay={self.interval}s, parallel senders={self.concurrency}, "
+                 f"batch={self.batch_size}, source={self.source}")
+
+    def measured_fps(self, window=5.0):
+        """Frames actually completed per second over the last `window` seconds"""
+        cutoff = time.time() - window
+        with self.lock:
+            return round(sum(1 for t in self.sent_times if t >= cutoff) / window, 2)
 
     def send_one_frame(self):
         if self.cancel_requested:
@@ -138,6 +154,7 @@ class TrafficState:
 
             files = {'file': (filename, payload, 'image/jpeg')}
             headers = {'X-Camera-Token': token} if token else {}
+            headers['X-Camera-Id'] = CAMERA_ID
             
             # Fast connect & read timeouts so slow/failing endpoints don't block the stream loop
             res = requests.post(target_url, files=files, headers=headers, timeout=(1.5, 2.5))
@@ -145,6 +162,7 @@ class TrafficState:
 
             with self.lock:
                 self.total_sent += 1
+                self.sent_times.append(time.time())
                 self.total_latency_ms += latency
                 self.last_frame_b64 = b64_str
                 self.last_filename = filename
@@ -206,19 +224,33 @@ def responsive_sleep(seconds: float, check_streaming: bool = True):
             break
         time.sleep(0.02)
 
+def _sender_loop(slot):
+    """One of `concurrency` parallel senders; exits when streaming stops or the knob is lowered"""
+    while state.is_streaming and not state.cancel_requested and slot < state.concurrency:
+        start = time.time()
+        try:
+            state.send_one_frame()
+        except Exception as frame_err:
+            state.log(f"⚠️ Error in background streaming frame: {frame_err}", "error")
+        sleep_time = max(0.0, state.interval - (time.time() - start))
+        if sleep_time:
+            responsive_sleep(sleep_time, check_streaming=True)
+
+
 def background_streaming_loop():
     print("[STREAM] 🚀 Background traffic streaming loop started.", flush=True)
-    state.log("🚀 Background traffic streaming loop started", "info")
+    state.log(f"🚀 Streaming with {state.concurrency} parallel sender(s)", "info")
+    senders = {}
     try:
+        # Keep one thread per slot; the "parallel senders" knob can change while streaming
         while state.is_streaming and not state.cancel_requested:
-            start = time.time()
-            try:
-                state.send_one_frame()
-            except Exception as frame_err:
-                state.log(f"⚠️ Error in background streaming frame: {frame_err}", "error")
-            elapsed = time.time() - start
-            sleep_time = max(0.01, state.interval - elapsed)
-            responsive_sleep(sleep_time, check_streaming=True)
+            for slot in range(state.concurrency):
+                if slot not in senders or not senders[slot].is_alive():
+                    senders[slot] = threading.Thread(target=_sender_loop, args=(slot,), daemon=True)
+                    senders[slot].start()
+            time.sleep(0.2)
+        for t in senders.values():
+            t.join(timeout=5)
     except Exception as err:
         state.log(f"❌ Background streaming loop exception: {err}", "error")
     finally:
@@ -233,18 +265,24 @@ class ConfigUpdateModel(BaseModel):
     source: str = None
     target_url: str = None
     camera_token: str = None
+    concurrency: int = None
 
 @app.get("/api/stats")
 def get_stats():
     with state.lock:
         avg_lat = (state.total_latency_ms / state.total_sent) if state.total_sent > 0 else 0.0
-        fps = (1.0 / state.interval) if state.interval > 0 else 0.0
+        # Target rate: each sender sends one frame per `interval` (0 = as fast as the gateway answers)
+        target_fps = round(state.concurrency / state.interval, 2) if state.interval > 0 else None
+    measured = state.measured_fps()
+    with state.lock:
         return {
             "target_url": state.target_url,
             "camera_token": state.camera_token,
             "source": state.source,
             "interval": state.interval,
-            "fps": round(fps, 2),
+            "fps": target_fps,
+            "measured_fps": measured,
+            "concurrency": state.concurrency,
             "batch_size": state.batch_size,
             "is_streaming": state.is_streaming,
             "total_sent": state.total_sent,
@@ -263,7 +301,8 @@ def update_config(body: ConfigUpdateModel):
         batch_size=body.batch_size,
         source=body.source,
         target_url=body.target_url,
-        camera_token=body.camera_token
+        camera_token=body.camera_token,
+        concurrency=body.concurrency
     )
     return {"status": "success", "message": "Configuration updated"}
 
@@ -298,18 +337,26 @@ def send_batch(background_tasks: BackgroundTasks):
     state.cancel_requested = False
     state.log(f"💥 Batch Burst triggered: sending {batch_count} frames...", "info")
     
+    def send_batch_frame(_):
+        if state.cancel_requested:
+            return
+        try:
+            state.send_one_frame()
+        except Exception as err:
+            state.log(f"⚠️ Error in batch frame: {err}", "error")
+        if state.interval:
+            responsive_sleep(state.interval, check_streaming=False)
+
     def run_batch():
-        for i in range(batch_count):
-            if state.cancel_requested:
-                state.log("🛑 Batch burst canceled by user request.", "info")
-                break
-            try:
-                state.send_one_frame()
-            except Exception as err:
-                state.log(f"⚠️ Error in batch frame: {err}", "error")
-            responsive_sleep(max(0.01, state.interval), check_streaming=False)
-        state.log(f"✅ Completed batch burst of {batch_count} frames.", "success")
-        
+        started = time.time()
+        with ThreadPoolExecutor(max_workers=state.concurrency) as pool:
+            list(pool.map(send_batch_frame, range(batch_count)))
+        took = time.time() - started
+        if state.cancel_requested:
+            state.log("🛑 Batch burst canceled by user request.", "info")
+        state.log(f"✅ Completed batch burst of {batch_count} frames in {took:.1f}s "
+                  f"({batch_count / max(took, 0.001):.1f} fps, {state.concurrency} parallel)", "success")
+
     background_tasks.add_task(run_batch)
     return {"status": "batch_started", "batch_size": batch_count}
 
@@ -332,8 +379,15 @@ def index_page():
             --accent-cyan: #00E5FF;
             --accent-red: #FF3344;
             --accent-green: #00E676;
+            --accent-lime: #C6FF00;
+            --accent-pink: #FF2E93;
+            --accent-emerald: #00B368;
+            --accent-rose: #F0243E;
+            --text-muted: #6B6B6B;
+            --border-color: #000000;
             --shadow-sm: 3px 3px 0px #000000;
             --shadow-md: 5px 5px 0px #000000;
+            --shadow-heavy: 6px 6px 0px #000000;
         }
 
         * { box-sizing: border-box; margin: 0; padding: 0; border-radius: 0 !important; }
@@ -590,13 +644,26 @@ def index_page():
             <!-- Speed Knob -->
             <div class="knob-group">
                 <div class="knob-label">
-                    <span>Sending Speed (Delay)</span>
+                    <span>Delay per Sender</span>
                     <span class="knob-val" id="speedVal">1.0s</span>
                 </div>
-                <input type="range" id="speedKnob" min="0.05" max="5.0" step="0.05" value="1.0" oninput="updateKnobs()">
+                <input type="range" id="speedKnob" min="0" max="5.0" step="0.05" value="1.0" oninput="updateKnobs()">
                 <div style="display: flex; justify-content: space-between; font-size: 0.7rem; color: var(--text-muted);">
-                    <span>⚡ 20 FPS (0.05s)</span>
-                    <span>0.2 FPS (5s) 🐢</span>
+                    <span>⚡ 0s = no delay (max speed)</span>
+                    <span>5s 🐢</span>
+                </div>
+            </div>
+
+            <!-- Parallel Senders Knob -->
+            <div class="knob-group">
+                <div class="knob-label">
+                    <span>Parallel Senders</span>
+                    <span class="knob-val" id="concVal">1</span>
+                </div>
+                <input type="range" id="concKnob" min="1" max="32" step="1" value="1" oninput="updateKnobs()">
+                <div style="display: flex; justify-content: space-between; font-size: 0.7rem; color: var(--text-muted);">
+                    <span>1 = one frame at a time</span>
+                    <span>32 in flight 🚀</span>
                 </div>
             </div>
 
@@ -606,7 +673,7 @@ def index_page():
                     <span>Batch Burst Size</span>
                     <span class="knob-val" id="batchVal">5 frames</span>
                 </div>
-                <input type="range" id="batchKnob" min="1" max="50" step="1" value="5" oninput="updateKnobs()">
+                <input type="range" id="batchKnob" min="1" max="500" step="1" value="5" oninput="updateKnobs()">
             </div>
 
             <!-- Data Source Selector Knob -->
@@ -660,6 +727,10 @@ def index_page():
                     <div class="stat-lbl">Target Rate (FPS)</div>
                 </div>
                 <div class="stat-box">
+                    <div class="stat-num" id="statMeasuredFps">0</div>
+                    <div class="stat-lbl">Measured Rate (FPS, last 5s)</div>
+                </div>
+                <div class="stat-box">
                     <div class="stat-num" id="statAvgLat">0 ms</div>
                     <div class="stat-lbl">Avg Ingestion Latency</div>
                 </div>
@@ -702,17 +773,19 @@ def index_page():
         function updateKnobs() {
             const interval = parseFloat(document.getElementById('speedKnob').value);
             const batch_size = parseInt(document.getElementById('batchKnob').value);
+            const concurrency = parseInt(document.getElementById('concKnob').value);
             const source = document.getElementById('sourceSelect').value;
             const target_url = document.getElementById('targetUrlInput').value;
             const camera_token = document.getElementById('tokenInput').value;
 
             document.getElementById('speedVal').innerText = interval + 's';
             document.getElementById('batchVal').innerText = batch_size + ' frames';
+            document.getElementById('concVal').innerText = concurrency;
 
             fetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ interval, batch_size, source, target_url, camera_token })
+                body: JSON.stringify({ interval, batch_size, source, target_url, camera_token, concurrency })
             });
         }
 
@@ -772,6 +845,10 @@ def index_page():
                     document.getElementById('speedKnob').value = data.interval;
                     document.getElementById('speedVal').innerText = data.interval + 's';
                 }
+                if (document.activeElement !== document.getElementById('concKnob')) {
+                    document.getElementById('concKnob').value = data.concurrency;
+                    document.getElementById('concVal').innerText = data.concurrency;
+                }
                 if (document.activeElement !== document.getElementById('batchKnob')) {
                     document.getElementById('batchKnob').value = data.batch_size;
                     document.getElementById('batchVal').innerText = data.batch_size + ' frames';
@@ -782,7 +859,8 @@ def index_page():
                 document.getElementById('statSuccess').innerText = data.success_count;
                 document.getElementById('statErrors').innerText = data.error_count;
                 document.getElementById('statAvgLat').innerText = data.avg_latency_ms + ' ms';
-                document.getElementById('statFps').innerText = data.fps;
+                document.getElementById('statFps').innerText = data.fps === null ? 'MAX' : data.fps;
+                document.getElementById('statMeasuredFps').innerText = data.measured_fps;
 
                 const successRate = data.total_sent > 0 
                     ? ((data.success_count / data.total_sent) * 100).toFixed(1) + '%' 
@@ -825,7 +903,38 @@ def index_page():
 </html>
 """
 
+def ingest_url(url: str) -> str:
+    """Accept either the full ingest endpoint or just the gateway / load balancer base URL"""
+    url = url.strip().rstrip("/")
+    if "://" not in url:
+        url = f"http://{url}"
+    return url if url.endswith("/ingest") else f"{url}/ingest"
+
+
 if __name__ == "__main__":
+    import argparse
     import uvicorn
-    print("🚀 Starting App 2: Interactive Traffic Controller Web App on Port 8002...")
-    uvicorn.run(app, host="0.0.0.0", port=8002)
+
+    parser = argparse.ArgumentParser(description="Traffic controller: load generator for the ingestion gateway")
+    parser.add_argument("--url", help="Gateway ingest URL or base URL, e.g. http://my-alb.amazonaws.com "
+                                      "(default: GATEWAY_URL env or http://localhost:8000/ingest)")
+    parser.add_argument("--token", help="Camera token (X-Camera-Token) (default: CAMERA_TOKEN env)")
+    parser.add_argument("--camera-id", help="Camera id shown on alerts (default: CAMERA_ID env or traffic-sim)")
+    parser.add_argument("--port", type=int, default=8002, help="Port for this controller's web UI (default 8002)")
+    parser.add_argument("--concurrency", type=int, help="Parallel senders, 1-32 (default 1; also a knob in the UI)")
+    parser.add_argument("--interval", type=float, help="Delay per sender in seconds, 0 = no delay (default 1.0)")
+    args = parser.parse_args()
+
+    if args.url:
+        state.target_url = ingest_url(args.url)
+    if args.token:
+        state.camera_token = args.token
+    if args.camera_id:
+        CAMERA_ID = args.camera_id
+    if args.concurrency or args.interval is not None:
+        state.update_config(interval=args.interval, concurrency=args.concurrency)
+
+    print(f"🎯 Sending frames to {state.target_url} as camera '{CAMERA_ID}' "
+          f"({state.concurrency} parallel sender(s), {state.interval}s delay)")
+    print(f"🚀 Starting App 2: Interactive Traffic Controller Web App on http://localhost:{args.port}")
+    uvicorn.run(app, host="0.0.0.0", port=args.port)

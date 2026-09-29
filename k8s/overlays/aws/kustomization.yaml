@@ -1,0 +1,94 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# AWS EKS: RDS PostgreSQL, ElastiCache Redis, S3 (via IRSA), ALB ingress with TLS, KEDA autoscaling.
+# Replace every <PLACEHOLDER> (see k8s/aws-eks-architecture.md), then:
+#   cp k8s/overlays/aws/secrets.env.example k8s/overlays/aws/secrets.env   # or use External Secrets
+#   kubectl apply -k k8s/overlays/aws
+namespace: wildlife-mlops
+
+resources:
+  - ../../base
+  - ingress.yaml
+  - storageclass-gp3.yaml
+
+components:
+  - ../../components/keda
+
+secretGenerator:
+  - name: wildlife-secrets
+    envs:
+      - secrets.env   # git-ignored; see secrets.env.example (or replace with external-secret.example.yaml)
+
+images:
+  - name: wildlife-base
+    newName: <ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/wildlife-base
+    newTag: latest   # deploy/aws/build-and-push.sh pins this to the git SHA
+
+patches:
+  # IRSA: pods get S3 access from this IAM role (created by deploy/aws/eksctl-cluster.yaml)
+  - target: {kind: ServiceAccount, name: wildlife-app}
+    patch: |-
+      - op: add
+        path: /metadata/annotations
+        value:
+          eks.amazonaws.com/role-arn: arn:aws:iam::<ACCOUNT_ID>:role/wildlife-app-s3
+
+  - target: {kind: ConfigMap, name: wildlife-config}
+    patch: |-
+      - {op: replace, path: /data/AWS_REGION, value: "<REGION>"}
+      - {op: replace, path: /data/S3_BUCKET, value: "<BUCKET_NAME>"}
+      - {op: replace, path: /data/S3_ENDPOINT_URL, value: ""}
+      - {op: replace, path: /data/MLFLOW_ARTIFACTS_DESTINATION, value: "s3://<BUCKET_NAME>/mlflow"}
+      # ElastiCache with in-transit encryption -> rediss://
+      - {op: replace, path: /data/REDIS_URL, value: "rediss://<ELASTICACHE_PRIMARY_ENDPOINT>:6379/0"}
+      - {op: replace, path: /data/REDIS_ADDRESS, value: "<ELASTICACHE_PRIMARY_ENDPOINT>:6379"}
+      - {op: replace, path: /data/CONSOLE_COOKIE_SECURE, value: "<COOKIE_SECURE>"}   # "true" once HTTPS is on
+
+  # ElastiCache uses TLS; the exporter only reads metrics inside the VPC
+  - target: {kind: Deployment, name: redis-exporter}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: REDIS_EXPORTER_SKIP_TLS_VERIFICATION, value: "true"}
+
+  - target: {kind: ScaledObject, name: worker}
+    patch: |-
+      - {op: replace, path: /spec/triggers/0/metadata/enableTLS, value: "true"}
+
+  # Node placement (node groups from deploy/aws/eksctl-cluster.yaml)
+  - target: {kind: Deployment, name: worker}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value: {workload: inference}
+  - target: {kind: Deployment, name: trainer}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value: {workload: training}
+      - op: add
+        path: /spec/template/spec/tolerations
+        value: [{key: dedicated, operator: Equal, value: training, effect: NoSchedule}]
+
+  # Requests sized for the small (2 vCPU) Free-plan nodes in deploy/aws/eksctl-cluster.yaml
+  - target: {kind: Deployment, name: "(gateway|hitl-service)"}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/containers/0/resources, value: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: 500m, memory: 768Mi}}}
+  - target: {kind: Deployment, name: "(mlflow|prometheus)"}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/containers/0/resources, value: {requests: {cpu: 100m, memory: 384Mi}, limits: {cpu: 500m, memory: 1Gi}}}
+  - target: {kind: Deployment, name: worker}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/containers/0/resources, value: {requests: {cpu: 500m, memory: 768Mi}, limits: {cpu: "2", memory: 2Gi}}}
+  - target: {kind: Deployment, name: trainer}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/containers/0/resources, value: {requests: {cpu: "1", memory: 2Gi}, limits: {cpu: "2", memory: 3Gi}}}
+  - target: {kind: ScaledObject, name: worker}
+    patch: |-
+      - {op: replace, path: /spec/maxReplicaCount, value: 4}
+
+  # EBS gp3 volumes for Prometheus and the trainer's dataset cache
+  - target: {kind: PersistentVolumeClaim}
+    patch: |-
+      - {op: add, path: /spec/storageClassName, value: gp3}
